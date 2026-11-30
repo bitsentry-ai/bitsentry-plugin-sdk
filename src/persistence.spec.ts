@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertPluginPersistenceContract,
+  connectionAvailabilitySchema,
   hasPluginCredentials,
   desktopCodePluginSchema,
   desktopPluginDescriptorSchema,
@@ -120,6 +121,15 @@ describe("plugin-owned persistence contract", () => {
     );
     expect(() => validatePluginResourceState(example(), "case", 2, {})).toThrow(
       "upgrade_required",
+    );
+  });
+
+  it("names every connection availability state in one schema", () => {
+    expect(connectionAvailabilitySchema.parse("upgrade_required")).toBe(
+      "upgrade_required",
+    );
+    expect(connectionAvailabilitySchema.safeParse("unknown").success).toBe(
+      false,
     );
   });
 
