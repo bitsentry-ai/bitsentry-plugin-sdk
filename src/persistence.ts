@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type {
   DesktopCodePlugin,
   DesktopPluginDescriptor,
@@ -5,8 +6,15 @@ import type {
   DesktopPluginPersistence,
 } from "./index";
 
-export type ConnectionAvailability =
-  "available" | "plugin_missing" | "upgrade_required" | "invalid_configuration";
+export const connectionAvailabilitySchema = z.enum([
+  "available",
+  "plugin_missing",
+  "upgrade_required",
+  "invalid_configuration",
+]);
+export type ConnectionAvailability = z.infer<
+  typeof connectionAvailabilitySchema
+>;
 
 /** Stable errors never contain plugin exceptions or configuration values. */
 export class PluginPersistenceError extends Error {
@@ -80,7 +88,7 @@ function matchesField(
  * `Object.prototype` would refuse a plain object that was created or cloned in another realm (a worker context, a
  * test sandbox), while a class instance still has a prototype that itself has a prototype.
  */
-function isPlainObject(value: object): boolean {
+function isPlainObject(value: unknown): boolean {
   const prototype: unknown = Object.getPrototypeOf(value);
   return (
     prototype === null ||
