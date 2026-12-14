@@ -1,5 +1,6 @@
 import type { DesktopPluginOperationContext } from "./index.js";
-import { isPlainObject } from "./json.js";
+import { isPlainObject, RESERVED_OBJECT_KEYS } from "./json.js";
+import { readOptionalString } from "./parsers.js";
 
 /** Default HTTP request timeout in milliseconds when no operation deadline is provided. */
 export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
@@ -16,6 +17,7 @@ const DEFAULT_MAX_BACKOFF_MS = 5_000;
 const DEFAULT_MAX_RETRIES = 2;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const EMPTY_BODY_STATUSES = new Set([204, 205, 304]);
+const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c)/i;
 
 const REDACTION_PATTERNS: readonly [RegExp, string][] = [
   [/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, "$1$2:[REDACTED]@"],
@@ -30,15 +32,15 @@ const REDACTION_PATTERNS: readonly [RegExp, string][] = [
     "[REDACTED]",
   ],
   [
-    /("[A-Za-z0-9_-]*(?:token|secret|password|passwd|api_?key|authorization|credential)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
+    /("[A-Za-z0-9_-]*(?:token|secret|password|passwd|api_?key|authorization|credential|auth_?pwd)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
     "$1[REDACTED]$3",
   ],
   [
-    /((?:^|[\s,{])(?:x-)?[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|authorization)\s*:\s*)(?:(?:Bearer|Basic|Token|Api-?Key)\s+)?([^\s"',;}\]]+)/gi,
+    /((?:^|[\s,{])(?:x-)?[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|authorization|auth_?pwd)\s*:\s*)(?:(?:Bearer|Basic|Token|Api-?Key)\s+)?(?:\[REDACTED\]|[^\s"',;}\]]+)/gi,
     "$1[REDACTED]",
   ],
   [
-    /((?:^|[?&;\s,"'])(?:[A-Za-z0-9_-]*[_-])?(?:access_?token|refresh_?token|id_?token|session_?token|auth_?token|private_?token|api_?key|client_?secret|secret|password|passwd|token|authorization)=)([^&\s"',;]+)/gi,
+    /((?:^|[?&;\s,"'([:])(?:[A-Za-z0-9_-]*[_-])?(?:access_?token|refresh_?token|id_?token|session_?token|auth_?token|private_?token|api_?key|client_?secret|secret|password|passwd|auth_?pwd|token|authorization)=)(?:\[REDACTED\]|[^&\s"',;)\]}]+)/gi,
     "$1[REDACTED]",
   ],
 ];
@@ -65,7 +67,11 @@ export type DeadlineSignalResult = {
 };
 
 function sanitizeUrlForError(rawUrl: string): string {
-  return rawUrl.replace(/(https?:\/\/)([^/@\s]+)@/gi, "$1[REDACTED]@");
+  const withoutQuery = rawUrl.trim().split(/[?#]/, 1)[0];
+  return withoutQuery.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/)?[^/@\s]+@/i,
+    "$1[REDACTED]@",
+  );
 }
 
 function clampTimeoutMs(ms: number): number {
@@ -287,6 +293,14 @@ export function validateBaseUrl(
 
   assertValidProtocol(parsed.protocol, options?.allowHttp === true);
 
+  const rawPath = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
+  if (
+    ENCODED_TRAVERSAL_PATTERN.test(parsed.pathname) ||
+    ENCODED_TRAVERSAL_PATTERN.test(rawPath)
+  ) {
+    throw new Error("Base URL must not contain encoded path traversal.");
+  }
+
   if (options?.preservePath === true) {
     parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
   } else {
@@ -297,8 +311,9 @@ export function validateBaseUrl(
   return parsed;
 }
 
-function abortReasonToError(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
+/** Converts an AbortSignal's reason into an Error instance. */
+export function toAbortError(signal: AbortSignal | null | undefined): Error {
+  const reason: unknown = signal?.reason;
   if (reason instanceof Error) {
     return reason;
   }
@@ -327,12 +342,12 @@ async function readChunkWithSignal(
     return reader.read();
   }
   if (signal.aborted) {
-    throw abortReasonToError(signal);
+    throw toAbortError(signal);
   }
   return new Promise<ReadableStreamReadResult<Uint8Array>>(
     (resolve, reject) => {
       const onAbort = (): void => {
-        const error = abortReasonToError(signal);
+        const error = toAbortError(signal);
         void reader.cancel(error).catch(() => undefined);
         reject(error);
       };
@@ -367,7 +382,7 @@ export async function readBoundedText(
   }
   if (signal?.aborted === true) {
     await response.body?.cancel().catch(() => undefined);
-    throw abortReasonToError(signal);
+    throw toAbortError(signal);
   }
 
   try {
@@ -507,11 +522,22 @@ function redactSingleSecret(text: string, secret: string): string {
   if (formEncoded !== encoded && formEncoded.length > 0) {
     redacted = replacePercentEncodedCaseInsensitive(redacted, formEncoded);
   }
+  const urlSearchEncoded = new URLSearchParams([["k", secret]])
+    .toString()
+    .slice(2);
+  if (
+    urlSearchEncoded !== secret &&
+    urlSearchEncoded !== encoded &&
+    urlSearchEncoded !== formEncoded &&
+    urlSearchEncoded.length > 0
+  ) {
+    redacted = replacePercentEncodedCaseInsensitive(redacted, urlSearchEncoded);
+  }
 
   return redacted;
 }
 
-function redactText(
+function redactRawText(
   text: string,
   secrets: readonly string[] | undefined,
 ): string {
@@ -528,6 +554,60 @@ function redactText(
     redacted = redacted.replace(pattern, replacement);
   }
   return redacted;
+}
+
+/** Options controlling redactText formatting and truncation. */
+export type RedactTextOptions = {
+  /** Additional secret strings to redact before truncation. */
+  secrets?: readonly string[];
+  /** Maximum characters to keep after redaction (appends "..." when truncated). */
+  maxChars?: number;
+  /** Collapses internal whitespace runs and trims when true. */
+  collapseWhitespace?: boolean;
+};
+
+/**
+ * Redacts explicit secrets and common credential patterns from text, with
+ * optional whitespace collapsing and character truncation.
+ */
+export function redactText(text: string, options?: RedactTextOptions): string {
+  let redacted = redactRawText(text, options?.secrets);
+  if (options?.collapseWhitespace === true) {
+    redacted = redacted.replace(/\s+/g, " ").trim();
+  }
+  const maxChars = options?.maxChars;
+  if (
+    maxChars !== undefined &&
+    Number.isInteger(maxChars) &&
+    maxChars >= 0 &&
+    redacted.length > maxChars
+  ) {
+    return maxChars === 0 ? "" : `${redacted.slice(0, maxChars)}...`;
+  }
+  return redacted;
+}
+
+/**
+ * Collects unique non-empty secret strings (including trimmed variants when
+ * surrounded by whitespace) for redaction.
+ */
+export function collectSecrets(...values: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const secrets: string[] = [];
+  const push = (entry: string): void => {
+    if (entry.length > 0 && !seen.has(entry)) {
+      seen.add(entry);
+      secrets.push(entry);
+    }
+  };
+  for (const raw of values) {
+    if (typeof raw !== "string" || raw.length === 0) {
+      continue;
+    }
+    push(raw);
+    push(raw.trim());
+  }
+  return secrets;
 }
 
 /** Options controlling formatRedactedHttpError. */
@@ -548,15 +628,15 @@ export function formatRedactedHttpError(
   options?: FormatRedactedHttpErrorOptions,
 ): string {
   const maxBodyChars = options?.maxBodyChars ?? DEFAULT_MAX_ERROR_BODY_CHARS;
-  const redacted = redactText(bodyText, options?.secrets);
-  const collapsed = redacted.replace(/\s+/g, " ").trim();
+  const collapsed = redactText(bodyText, {
+    secrets: options?.secrets,
+    collapseWhitespace: true,
+    maxChars: maxBodyChars,
+  });
   if (collapsed.length === 0) {
     return `HTTP ${String(status)}`;
   }
-  if (collapsed.length <= maxBodyChars) {
-    return `HTTP ${String(status)}: ${collapsed}`;
-  }
-  return `HTTP ${String(status)}: ${collapsed.slice(0, maxBodyChars)}...`;
+  return `HTTP ${String(status)}: ${collapsed}`;
 }
 
 /** Options for fetchJson. */
@@ -672,7 +752,7 @@ function computeExponentialBackoffMs(
 
 function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) {
-    return Promise.reject(abortReasonToError(signal));
+    return Promise.reject(toAbortError(signal));
   }
   if (ms <= 0) {
     return Promise.resolve();
@@ -680,7 +760,7 @@ function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(abortReasonToError(signal));
+      reject(toAbortError(signal));
     };
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);
@@ -877,7 +957,7 @@ function formatThrownFetchError(
   return {
     ok: false,
     status: 0,
-    error: redactText(rawMessage, secrets),
+    error: redactRawText(rawMessage, secrets),
     attempts,
   };
 }
@@ -886,11 +966,10 @@ function capRedactedBodyText(
   bodyText: string,
   secrets: readonly string[] | undefined,
 ): string {
-  const redacted = redactText(bodyText, secrets);
-  if (redacted.length <= MAX_RETURNED_BODY_TEXT_CHARS) {
-    return redacted;
-  }
-  return `${redacted.slice(0, MAX_RETURNED_BODY_TEXT_CHARS)}...`;
+  return redactText(bodyText, {
+    secrets,
+    maxChars: MAX_RETURNED_BODY_TEXT_CHARS,
+  });
 }
 
 async function handleResponse(
@@ -1122,4 +1201,538 @@ export async function fetchJson(
   } finally {
     deadline.cleanup();
   }
+}
+
+/** Structured HTTP error carrying status and optional response metadata. */
+export class PluginHttpError extends Error {
+  readonly status: number;
+  readonly headers?: Headers;
+  readonly bodyText?: string;
+  readonly timedOut?: boolean;
+  readonly attempts: number;
+
+  constructor(
+    status: number,
+    message: string,
+    details?: {
+      headers?: Headers;
+      bodyText?: string;
+      timedOut?: boolean;
+      attempts?: number;
+      cause?: unknown;
+    },
+  ) {
+    super(
+      message,
+      details?.cause === undefined ? undefined : { cause: details.cause },
+    );
+    this.name = "PluginHttpError";
+    this.status = status;
+    this.headers = details?.headers;
+    this.bodyText = details?.bodyText;
+    this.timedOut = details?.timedOut;
+    this.attempts = details?.attempts ?? 0;
+  }
+}
+
+/** Formats a validated URL without trailing slash on non-root paths (or origin-only for root). */
+export function formatNormalizedBaseUrl(url: URL): string {
+  return url.pathname === "/" ? url.origin : `${url.origin}${url.pathname}`;
+}
+
+/** Options controlling resolveAllowedBaseUrl enforcement. */
+export type ResolveAllowedBaseUrlOptions = {
+  /** Fallback base URL when rawUrl is missing or blank. */
+  defaultBaseUrl?: string;
+  /** Built-in allowlisted base URLs that are always permitted. */
+  builtinOrigins?: readonly string[];
+  /**
+   * Environment variable names holding comma-separated allowed base URLs.
+   * When unset, any HTTPS URL is allowed unless builtinOrigins or requireAllowlist is set.
+   */
+  envVars?: readonly string[];
+  /** Allows http: URLs when true (defaults to false). */
+  allowHttp?: boolean;
+  /** Preserves URL path prefix (defaults to true). */
+  preservePath?: boolean;
+  /** Requires exact normalized match against allowlist entries rather than prefix match. */
+  exactMatch?: boolean;
+  /** Restricts the normalized pathname to one of these exact values (for example ["/", "/api/0"]). */
+  allowedPaths?: readonly string[];
+  /** Prepends https:// to env allowlist entries that omit a scheme. */
+  allowBareEnvHosts?: boolean;
+  /** Skips malformed env allowlist entries instead of throwing when true. */
+  ignoreInvalidEnvEntries?: boolean;
+  /** Enforces the allowlist even when builtinOrigins is empty and envVars are unset. */
+  requireAllowlist?: boolean;
+  /** Human-readable service name used in error messages. */
+  serviceName?: string;
+  /** Input field name used when rawUrl and defaultBaseUrl are both missing. */
+  fieldName?: string;
+};
+
+type RawEnvAllowlist = {
+  entries: string[];
+  hasNonEmptyEnv: boolean;
+};
+
+function readRawEnvAllowlistEntries(
+  envVars: readonly string[] | undefined,
+): RawEnvAllowlist {
+  if (envVars === undefined || typeof process === "undefined") {
+    return { entries: [], hasNonEmptyEnv: false };
+  }
+  const entries: string[] = [];
+  let hasNonEmptyEnv = false;
+  for (const name of envVars) {
+    const raw = process.env[name];
+    if (typeof raw !== "string") {
+      continue;
+    }
+    if (raw.trim().length > 0) {
+      hasNonEmptyEnv = true;
+    }
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0) {
+        entries.push(trimmed);
+      }
+    }
+  }
+  return { entries, hasNonEmptyEnv };
+}
+
+function normalizeAllowedPaths(
+  paths: readonly string[] | undefined,
+): string[] | undefined {
+  if (paths === undefined) {
+    return undefined;
+  }
+  return paths.map((entry) => entry.replace(/\/+$/, "") || "/");
+}
+
+function parseAllowlistUrl(
+  candidate: string,
+  safeEntry: string,
+  options: ResolveAllowedBaseUrlOptions,
+  envHint: string,
+): URL {
+  let rawParsed: URL;
+  try {
+    rawParsed = new URL(candidate);
+  } catch (cause) {
+    throw new Error(
+      `${envHint} contains an invalid allowed base URL "${safeEntry}".`,
+      { cause },
+    );
+  }
+  if (
+    rawParsed.protocol !== "https:" &&
+    !(options.allowHttp === true && rawParsed.protocol === "http:")
+  ) {
+    const expected = options.allowHttp === true ? "https: or http:" : "https:";
+    throw new Error(`${envHint} entry "${safeEntry}" must use ${expected}.`);
+  }
+  try {
+    return validateBaseUrl(candidate, {
+      allowHttp: options.allowHttp === true,
+      preservePath: true,
+    });
+  } catch (cause) {
+    throw new Error(
+      `${envHint} contains an invalid allowed base URL "${safeEntry}".`,
+      { cause },
+    );
+  }
+}
+
+function validateAllowlistEntry(
+  rawEntry: string,
+  options: ResolveAllowedBaseUrlOptions,
+  envHint: string,
+  allowedPaths: readonly string[] | undefined,
+): string | undefined {
+  let candidate = rawEntry;
+  if (options.allowBareEnvHosts === true && !rawEntry.includes("://")) {
+    candidate = `https://${rawEntry}`;
+  }
+  const safeEntry = sanitizeUrlForError(rawEntry);
+  let parsed: URL;
+  try {
+    parsed = parseAllowlistUrl(candidate, safeEntry, options, envHint);
+  } catch (cause) {
+    if (options.ignoreInvalidEnvEntries === true) {
+      return undefined;
+    }
+    throw cause;
+  }
+  if (allowedPaths !== undefined && !allowedPaths.includes(parsed.pathname)) {
+    if (options.ignoreInvalidEnvEntries === true) {
+      return undefined;
+    }
+    throw new Error(
+      `${envHint} entry "${safeEntry}" has unsupported path "${parsed.pathname}"; use ${allowedPaths.join(" or ")}.`,
+    );
+  }
+  if (options.preservePath === false) {
+    return parsed.origin;
+  }
+  return formatNormalizedBaseUrl(parsed);
+}
+
+function normalizeBuiltins(options: ResolveAllowedBaseUrlOptions): string[] {
+  const allowHttp = options.allowHttp === true;
+  const preservePath = options.preservePath !== false;
+  return [
+    ...new Set(
+      (options.builtinOrigins ?? []).map((entry) =>
+        formatNormalizedBaseUrl(
+          validateBaseUrl(entry, { allowHttp, preservePath }),
+        ),
+      ),
+    ),
+  ];
+}
+
+function collectEnvAllowedUrls(
+  options: ResolveAllowedBaseUrlOptions,
+  envHint: string,
+  allowedPaths: readonly string[] | undefined,
+): { entries: string[]; hasNonEmptyEnv: boolean } {
+  const raw = readRawEnvAllowlistEntries(options.envVars);
+  const allowed = new Set<string>();
+  for (const rawEntry of raw.entries) {
+    const normalized = validateAllowlistEntry(
+      rawEntry,
+      options,
+      envHint,
+      allowedPaths,
+    );
+    if (normalized !== undefined) {
+      allowed.add(normalized);
+    }
+  }
+  return { entries: [...allowed], hasNonEmptyEnv: raw.hasNonEmptyEnv };
+}
+
+function isUrlPermitted(
+  normalized: string,
+  allowed: readonly string[],
+  options: ResolveAllowedBaseUrlOptions,
+): boolean {
+  if (options.exactMatch === true) {
+    return allowed.includes(normalized);
+  }
+  try {
+    validateBaseUrl(normalized, {
+      allowedOrigins: allowed,
+      allowHttp: options.allowHttp === true,
+      preservePath: options.preservePath !== false,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatNotAllowedMessage(
+  service: string,
+  parsed: URL,
+  preservePath: boolean | undefined,
+  envHint: string | undefined,
+): string {
+  const pathPart = parsed.pathname === "/" ? "" : parsed.pathname;
+  const displayTarget = `${parsed.host.toLowerCase()}${pathPart}`;
+  const listName =
+    preservePath === false ? "allowed origins list" : "allowlist";
+  const envSentence =
+    envHint === undefined ? "" : ` Set ${envHint} to allow this host.`;
+  return `${service} base URL "${displayTarget}" is not in the ${listName}.${envSentence}`;
+}
+
+/**
+ * Validates, normalizes, and checks a plugin base URL against built-in origins
+ * and environment allowlist variables, returning a normalized URL string.
+ */
+export function resolveAllowedBaseUrl(
+  rawUrl: unknown,
+  options: ResolveAllowedBaseUrlOptions = {},
+): string {
+  const service = options.serviceName ?? "Plugin";
+  const raw = readOptionalString(rawUrl) ?? options.defaultBaseUrl;
+  if (raw === undefined) {
+    throw new Error(`${options.fieldName ?? "baseUrl"} is required.`);
+  }
+  const allowHttp = options.allowHttp === true;
+  const parsed = validateBaseUrl(raw, { allowHttp, preservePath: true });
+  const allowedPaths = normalizeAllowedPaths(options.allowedPaths);
+  if (allowedPaths !== undefined && !allowedPaths.includes(parsed.pathname)) {
+    throw new Error(
+      `${service} base URL path "${parsed.pathname}" is not supported; use ${allowedPaths.join(" or ")}.`,
+    );
+  }
+  let normalized = formatNormalizedBaseUrl(parsed);
+  if (options.preservePath === false) {
+    normalized = parsed.origin;
+  }
+  const builtins = normalizeBuiltins(options);
+  if (builtins.length > 0 && isUrlPermitted(normalized, builtins, options)) {
+    return normalized;
+  }
+  let envHint: string | undefined;
+  if (options.envVars !== undefined && options.envVars.length > 0) {
+    envHint = options.envVars.join(" or ");
+  }
+  const envResult = collectEnvAllowedUrls(
+    options,
+    envHint ?? "allowed base URLs",
+    allowedPaths,
+  );
+  const allowed = [...new Set([...builtins, ...envResult.entries])];
+  const enforceAllowlist =
+    options.requireAllowlist === true ||
+    allowed.length > 0 ||
+    envResult.hasNonEmptyEnv;
+  if (enforceAllowlist && !isUrlPermitted(normalized, allowed, options)) {
+    throw new Error(
+      formatNotAllowedMessage(service, parsed, options.preservePath, envHint),
+    );
+  }
+  return normalized;
+}
+
+/** Options controlling extractJsonErrorField extraction and redaction. */
+export type ExtractJsonErrorFieldOptions = {
+  /** Candidate field names checked in order (defaults to detail, error_description, error, message). */
+  fields?: readonly string[];
+  /** Combine error and error_description as "error: error_description" when detail is absent. */
+  combineOAuthError?: boolean;
+  /** Additional secret strings to redact. */
+  secrets?: readonly string[];
+  /** Maximum characters to keep after redaction (defaults to 300). */
+  maxChars?: number;
+};
+
+const DEFAULT_ERROR_DETAIL_FIELDS = [
+  "detail",
+  "error_description",
+  "error",
+  "message",
+] as const;
+
+function extractOAuthErrorDetail(
+  record: Record<string, unknown>,
+): string | undefined {
+  const detail = readOptionalString(record.detail);
+  if (detail !== undefined) {
+    return detail;
+  }
+  const code = readOptionalString(record.error);
+  const desc = readOptionalString(record.error_description);
+  if (code !== undefined && desc !== undefined) {
+    return `${code}: ${desc}`;
+  }
+  return desc ?? code ?? readOptionalString(record.message);
+}
+
+function extractFirstErrorField(
+  record: Record<string, unknown>,
+  fields: readonly string[],
+): string | undefined {
+  for (const field of fields) {
+    const candidate = readOptionalString(record[field]);
+    if (candidate !== undefined) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Safely parses a JSON error body, extracts the first matching string field,
+ * redacts secrets, collapses whitespace, and truncates to maxChars.
+ */
+export function extractJsonErrorField(
+  bodyText: string | undefined,
+  options?: ExtractJsonErrorFieldOptions,
+): string | undefined {
+  if (bodyText === undefined || bodyText.trim().length === 0) {
+    return undefined;
+  }
+  const parsed = parseJsonSafely(bodyText);
+  if (!parsed.ok || !isPlainObject(parsed.value)) {
+    return undefined;
+  }
+  let raw: string | undefined;
+  if (options?.combineOAuthError === true) {
+    raw = extractOAuthErrorDetail(parsed.value);
+  } else {
+    raw = extractFirstErrorField(
+      parsed.value,
+      options?.fields ?? DEFAULT_ERROR_DETAIL_FIELDS,
+    );
+  }
+  if (raw === undefined) {
+    return undefined;
+  }
+  const cleaned = redactText(raw, {
+    secrets: options?.secrets,
+    collapseWhitespace: true,
+    maxChars: options?.maxChars ?? DEFAULT_MAX_ERROR_BODY_CHARS,
+  });
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** Preflight deadline or cancellation failure returned by checkOperationDeadline. */
+export type OperationDeadlineFailure = {
+  kind: "cancelled" | "timeout";
+  message: string;
+};
+
+/**
+ * Checks whether an operation context is already aborted or past its deadline
+ * before issuing an outbound request.
+ */
+export function checkOperationDeadline(
+  operation?: DesktopPluginOperationContext,
+): OperationDeadlineFailure | undefined {
+  if (operation?.signal?.aborted === true) {
+    if (isTimeoutReason(undefined, operation.signal)) {
+      return { kind: "timeout", message: "Operation deadline exceeded." };
+    }
+    return { kind: "cancelled", message: "HTTP request was cancelled." };
+  }
+  const deadlineAt = operation?.deadlineAt;
+  if (deadlineAt !== undefined) {
+    if (!Number.isFinite(deadlineAt)) {
+      return { kind: "timeout", message: "Operation deadline is invalid." };
+    }
+    if (deadlineAt <= Date.now()) {
+      return { kind: "timeout", message: "Operation deadline exceeded." };
+    }
+  }
+  return undefined;
+}
+
+/** Single entry parsed from an RFC 5988 HTTP Link header. */
+export type ParsedLinkEntry = {
+  url: string;
+  rels: string[];
+  params: Record<string, string>;
+};
+
+const LINK_SEGMENT_PATTERN = /^<([^>]+)>(.*)$/;
+const LINK_PARAM_PATTERN = /;\s*([A-Za-z0-9_-]+)=(?:"([^"]*)"|([^;\s,]+))/g;
+
+/**
+ * Parses an RFC 5988 HTTP Link header into structured entries with normalized
+ * lowercase rel tokens and key/value parameters (such as results or cursor).
+ */
+export function parseLinkHeader(linkHeader: string | null): ParsedLinkEntry[] {
+  if (linkHeader === null || linkHeader.trim().length === 0) {
+    return [];
+  }
+  const entries: ParsedLinkEntry[] = [];
+  for (const rawSegment of linkHeader.split(/,(?=\s*<)/)) {
+    const match = LINK_SEGMENT_PATTERN.exec(rawSegment.trim());
+    const url = match?.[1]?.trim();
+    const rawParams = match?.[2];
+    if (url === undefined || url.length === 0 || rawParams === undefined) {
+      continue;
+    }
+    const params: Record<string, string> = {};
+    LINK_PARAM_PATTERN.lastIndex = 0;
+    for (
+      let param = LINK_PARAM_PATTERN.exec(rawParams);
+      param !== null;
+      param = LINK_PARAM_PATTERN.exec(rawParams)
+    ) {
+      const key = param[1].toLowerCase();
+      if (RESERVED_OBJECT_KEYS.has(key)) {
+        continue;
+      }
+      const quoted: string | undefined = param.at(2);
+      const bare: string | undefined = param.at(3);
+      params[key] = quoted ?? bare ?? "";
+    }
+    const relRaw = Object.hasOwn(params, "rel") ? params.rel : "";
+    let rels: string[] = [];
+    if (relRaw.length > 0) {
+      rels = relRaw
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((token) => token.length > 0);
+    }
+    entries.push({ url, rels, params });
+  }
+  return entries;
+}
+
+/** Options controlling resolveSameOriginUrl enforcement. */
+export type ResolveSameOriginUrlOptions = {
+  /** Current page URL used as resolution base for relative links. */
+  currentUrl?: string;
+  /** Human-readable label used in error messages. */
+  label?: string;
+  /** Allows matching http: when baseUrl itself uses http:. */
+  allowHttp?: boolean;
+};
+
+/**
+ * Resolves a pagination or follow-up URL against baseUrl/currentUrl and asserts
+ * it uses HTTPS (unless allowHttp is true and both URLs use http:), has no
+ * embedded credentials, matches baseUrl's origin, has no encoded slash or dot
+ * traversal sequences (%2e/%2f/%5c), and stays within baseUrl's path prefix.
+ */
+export function resolveSameOriginUrl(
+  candidateUrl: string,
+  baseUrl: string,
+  options?: ResolveSameOriginUrlOptions,
+): string {
+  const label = options?.label ?? "Pagination URL";
+  let base: URL;
+  try {
+    base = new URL(baseUrl);
+  } catch (cause) {
+    throw new Error(`${label} base URL is invalid.`, { cause });
+  }
+  const defaultBase = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateUrl, options?.currentUrl ?? defaultBase);
+  } catch (cause) {
+    throw new Error(`${label} contains an invalid URL.`, { cause });
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`${label} must not contain embedded credentials.`);
+  }
+  const protocolOk =
+    parsed.protocol === "https:" ||
+    (options?.allowHttp === true &&
+      parsed.protocol === "http:" &&
+      base.protocol === "http:");
+  if (!protocolOk) {
+    throw new Error(`${label} must use https:.`);
+  }
+  if (parsed.origin !== base.origin) {
+    throw new Error(
+      `${label} points to an unexpected cross-origin destination.`,
+    );
+  }
+  const rawPath = candidateUrl.split(/[?#]/, 1)[0];
+  if (
+    ENCODED_TRAVERSAL_PATTERN.test(parsed.pathname) ||
+    ENCODED_TRAVERSAL_PATTERN.test(rawPath)
+  ) {
+    throw new Error(`${label} contains encoded path traversal.`);
+  }
+  const basePath = base.pathname.replace(/\/+$/, "");
+  if (
+    basePath.length > 0 &&
+    parsed.pathname !== basePath &&
+    !parsed.pathname.startsWith(`${basePath}/`)
+  ) {
+    throw new Error(`${label} points outside the configured API base path.`);
+  }
+  return parsed.toString();
 }

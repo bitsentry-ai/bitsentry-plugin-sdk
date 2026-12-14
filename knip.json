@@ -2,7 +2,9 @@
   "$schema": "https://unpkg.com/knip@6/schema.json",
   "entry": [
     "src/index.ts",
+    "src/runtime.ts",
     "src/http.ts",
+    "src/oauth.ts",
     "src/parsers.ts",
     "src/testing.ts",
     "src/eslint/index.ts",

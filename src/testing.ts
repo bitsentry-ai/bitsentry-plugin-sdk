@@ -3,6 +3,7 @@ import type {
   DesktopPluginCodeHostContext,
   DesktopPluginOperationContext,
 } from "./index.js";
+import { toAbortError } from "./http.js";
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -186,14 +187,6 @@ function resolveRequestBody(init: RequestInit | undefined): string | null {
     return init.body.toString();
   }
   return "[binary body]";
-}
-
-function toAbortError(signal: AbortSignal | null | undefined): Error {
-  const reason: unknown = signal?.reason;
-  if (reason instanceof Error) {
-    return reason;
-  }
-  return new DOMException("The operation was aborted.", "AbortError");
 }
 
 function waitWithSignal(
