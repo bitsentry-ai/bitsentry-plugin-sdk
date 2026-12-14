@@ -30,22 +30,30 @@ describe("@bitsentry/plugin-sdk/http", () => {
     const expired = deadlineSignal({ deadlineAt: Date.now() - 10 });
     expect(expired.remainingMs).toBe(0);
     expect(expired.signal.aborted).toBe(true);
+
+    const fractional = deadlineSignal(undefined, 1500.5);
+    expect(fractional.remainingMs).toBe(1501);
+    const farFuture = deadlineSignal({ deadlineAt: Date.now() + 1e12 });
+    expect(farFuture.remainingMs).toBe(2_147_483_647);
   });
 
-  it("parses allowed base URLs with deduplication and credential rejection", () => {
+  it("parses allowed base URLs with path-prefix preservation and credential rejection", () => {
     expect(
       parseAllowedBaseUrls(
-        "https://api.example.com/v1, https://api.example.com/v2, https://eu.example.com",
+        "https://api.example.com/v1, https://api.example.com/v1/, https://eu.example.com",
       ),
-    ).toEqual(["https://api.example.com", "https://eu.example.com"]);
+    ).toEqual(["https://api.example.com/v1", "https://eu.example.com"]);
 
     expect(
-      parseAllowedBaseUrls(undefined, ["https://default.example.com/api"]),
+      parseAllowedBaseUrls(undefined, ["https://default.example.com/"]),
     ).toEqual(["https://default.example.com"]);
 
-    expect(() => parseAllowedBaseUrls("https://user:pass@example.com")).toThrow(
-      "embedded credentials",
-    );
+    expect(() =>
+      parseAllowedBaseUrls("https://user:hunter2@example.com"),
+    ).toThrow("embedded credentials");
+    expect(() =>
+      parseAllowedBaseUrls("https://user:hunter2@example.com"),
+    ).not.toThrow("hunter2");
     expect(() => parseAllowedBaseUrls("ftp://example.com")).toThrow(
       "must use http: or https:",
     );
@@ -89,6 +97,19 @@ describe("@bitsentry/plugin-sdk/http", () => {
     ).toThrow("not in the allowed origins list");
     expect(() =>
       validateBaseUrl("https://api.example.com", { allowedOrigins: [] }),
+    ).toThrow("not in the allowed origins list");
+
+    expect(
+      validateBaseUrl("https://corp.example.com/itop/webservices/rest.php", {
+        allowedOrigins: ["https://corp.example.com/itop/webservices"],
+        preservePath: true,
+      }).pathname,
+    ).toBe("/itop/webservices/rest.php");
+    expect(() =>
+      validateBaseUrl("https://corp.example.com/admin", {
+        allowedOrigins: ["https://corp.example.com/itop/webservices"],
+        preservePath: true,
+      }),
     ).toThrow("not in the allowed origins list");
   });
 
@@ -176,21 +197,78 @@ describe("@bitsentry/plugin-sdk/http", () => {
     expect(parseRetryAfterMs("not-a-date")).toBeUndefined();
   });
 
-  it("redacts explicit secrets, URL-encoded secrets, and token patterns before truncation", () => {
-    const secret = "super/secret+token=42";
-    const encoded = encodeURIComponent(secret);
-    const body = `Unauthorized for Bearer abc.def.ghi token=${secret} encoded=${encoded} pat=ghp_1234567890abcdef`;
+  it("redacts JSON secrets, overlapping secrets, multiline secrets, and header tokens", () => {
+    const shortSecret = "abc";
+    const longSecret = "abcdef123";
+    const multilineSecret = "line1\nline2 secret";
+    const body = JSON.stringify({
+      access_token: "opaque_json_secret",
+      password: "hunter2password",
+      detail: `vals ${longSecret} ${multilineSecret} https://admin:pw123@host.test/api X-Api-Key: header-secret auth_token=prefixed_secret sntrys_abc1234567890=`,
+    });
 
     const formatted = formatRedactedHttpError(401, body, {
-      secrets: [secret],
-      maxBodyChars: 120,
+      secrets: [shortSecret, longSecret, multilineSecret],
+      maxBodyChars: 500,
     });
     expect(formatted).toContain("HTTP 401:");
-    expect(formatted).not.toContain(secret);
-    expect(formatted).not.toContain(encoded);
-    expect(formatted).not.toContain("abc.def.ghi");
-    expect(formatted).not.toContain("ghp_1234567890abcdef");
+    expect(formatted).not.toContain("opaque_json_secret");
+    expect(formatted).not.toContain("hunter2password");
+    expect(formatted).not.toContain("def123");
+    expect(formatted).not.toContain("line2 secret");
+    expect(formatted).not.toContain("pw123");
+    expect(formatted).not.toContain("header-secret");
+    expect(formatted).not.toContain("prefixed_secret");
+    expect(formatted).not.toContain("sntrys_abc1234567890=");
     expect(formatted).toContain("[REDACTED]");
+  });
+
+  it("handles HEAD 200, Retry-After beyond budget, invalid options, and DNS errors for redirect hosts", async () => {
+    const headStub = createStubFetch([{ status: 200, text: "" }]);
+    const headResult = await fetchJson("https://api.example.com/health", {
+      method: "HEAD",
+      fetchFn: headStub,
+    });
+    expect(headResult).toMatchObject({
+      ok: true,
+      status: 200,
+      data: undefined,
+    });
+
+    const longRetryStub = createStubFetch([
+      { status: 429, headers: { "retry-after": "60" }, text: "slow down" },
+    ]);
+    const longRetryResult = await fetchJson("https://api.example.com/rate", {
+      fetchFn: longRetryStub,
+      maxBackoffMs: 50,
+      maxRetries: 2,
+    });
+    expect(longRetryResult).toMatchObject({
+      ok: false,
+      status: 429,
+      attempts: 1,
+    });
+
+    const dnsStub = createStubFetch([
+      {
+        error: new TypeError("fetch failed", {
+          cause: new Error("getaddrinfo ENOTFOUND redirect.example.com"),
+        }),
+      },
+      { status: 200, json: { recovered: true } },
+    ]);
+    const dnsResult = await fetchJson("https://redirect.example.com/data", {
+      fetchFn: dnsStub,
+      maxRetries: 1,
+      baseBackoffMs: 1,
+    });
+    expect(dnsResult).toMatchObject({ ok: true, attempts: 2 });
+
+    const invalidResult = await fetchJson("https://api.example.com/bad", {
+      maxRetries: Number.NaN,
+      fetchFn: createStubFetch([]),
+    });
+    expect(invalidResult).toMatchObject({ ok: false, status: 0, attempts: 0 });
   });
 
   it("retries GET on 429/503 honoring Retry-After, but never retries non-idempotent POST", async () => {

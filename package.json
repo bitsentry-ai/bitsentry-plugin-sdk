@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "packageManager": "pnpm@10.32.1",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   },
   "main": "./dist/index.js",
   "module": "./dist/esm/index.js",
@@ -64,14 +64,18 @@
       "default": "./dist/testing.js"
     },
     "./eslint": {
-      "types": "./dist/esm/eslint/index.d.ts",
-      "import": "./dist/esm/eslint/index.js",
+      "import": {
+        "types": "./dist/esm/eslint/index.d.ts",
+        "default": "./dist/esm/eslint/index.js"
+      },
       "default": "./dist/esm/eslint/index.js"
     },
-    "./tsconfig.base.json": "./tsconfig.base.json"
+    "./tsconfig.base.json": "./tsconfig.base.json",
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "rm -rf dist && tsc6 -p tsconfig.build.json && tsc6 -p tsconfig.esm.json && node scripts/finalize-build.mjs",
+    "typecheck": "tsc6 -p tsconfig.typecheck.json",
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
     "lint": "pnpm run lint:ts6",
@@ -109,8 +113,8 @@
     "eslint-plugin-sonarjs": "^4.0.0",
     "eslint-plugin-unicorn": "^68.0.0",
     "globals": "^17.0.0",
-    "typescript": ">=5.8.0",
-    "typescript-eslint": "^8.0.0"
+    "typescript": ">=5.8.0 <7.0.0",
+    "typescript-eslint": "^8.56.0"
   },
   "peerDependenciesMeta": {
     "@eslint/js": {

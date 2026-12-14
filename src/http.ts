@@ -7,32 +7,45 @@ export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 /** Default maximum HTTP response body size in bytes (2 MiB). */
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MAX_ERROR_BODY_CHARS = 300;
+const MAX_RETURNED_BODY_TEXT_CHARS = 4_096;
 const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
 const DEFAULT_BASE_BACKOFF_MS = 250;
 const DEFAULT_MAX_BACKOFF_MS = 5_000;
 const DEFAULT_MAX_RETRIES = 2;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const EMPTY_BODY_STATUSES = new Set([204, 205, 304]);
 
 const REDACTION_PATTERNS: readonly [RegExp, string][] = [
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]"],
-  [/\bgh[pousr]_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]"],
-  [/\bsntrys?_[A-Za-z0-9._+/=-]{10,}\b/g, "[REDACTED]"],
-  [/\bph[cx]_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]"],
-  [/\bol_api_[A-Za-z0-9_]{10,}\b/g, "[REDACTED]"],
+  [/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, "$1$2:[REDACTED]@"],
+  [/\b(Bearer|Basic|Token|Api-?Key)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
+  [/\bgh[pousr]_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
+  [/\bsntrys?_[A-Za-z0-9._+/=-]{10,}(?![A-Za-z0-9._+/=-])/g, "[REDACTED]"],
+  [/\bph[cx]_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
+  [/\bol_api_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
   [
-    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
+    /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9._+/=-])/g,
     "[REDACTED]",
   ],
   [
-    /\b(access_?token|refresh_?token|id_?token|api_?key|client_?secret|secret|password|passwd|token|authorization)=([^&\s"',;]+)/gi,
-    "$1=[REDACTED]",
+    /("[A-Za-z0-9_-]*(?:token|secret|password|passwd|api_?key|authorization|credential)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
+    "$1[REDACTED]$3",
+  ],
+  [
+    /((?:^|[\s,{])(?:x-)?[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|authorization)\s*:\s*)(?:(?:Bearer|Basic|Token|Api-?Key)\s+)?([^\s"',;}\]]+)/gi,
+    "$1[REDACTED]",
+  ],
+  [
+    /((?:^|[?&;\s,"'])(?:[A-Za-z0-9_-]*[_-])?(?:access_?token|refresh_?token|id_?token|session_?token|auth_?token|private_?token|api_?key|client_?secret|secret|password|passwd|token|authorization)=)([^&\s"',;]+)/gi,
+    "$1[REDACTED]",
   ],
 ];
 
 /** Error thrown when an HTTP response body exceeds the configured byte limit. */
 export class PluginHttpBodyLimitError extends Error {
+  readonly code = "PLUGIN_HTTP_BODY_LIMIT";
   readonly maxBytes: number;
 
   constructor(maxBytes: number) {
@@ -51,6 +64,17 @@ export type DeadlineSignalResult = {
   cleanup: () => void;
 };
 
+function sanitizeUrlForError(rawUrl: string): string {
+  return rawUrl.replace(/(https?:\/\/)([^/@\s]+)@/gi, "$1[REDACTED]@");
+}
+
+function clampTimeoutMs(ms: number): number {
+  if (ms <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_TIMEOUT_MS, Math.ceil(ms));
+}
+
 function computeRemainingMs(
   operation: DesktopPluginOperationContext | undefined,
   defaultTimeoutMs: number | undefined,
@@ -63,18 +87,19 @@ function computeRemainingMs(
   }
   const deadlineAt = operation?.deadlineAt;
   if (deadlineAt !== undefined && Number.isFinite(deadlineAt)) {
-    const fromDeadline = Math.max(0, Math.floor(deadlineAt - Date.now()));
+    const fromDeadline = clampTimeoutMs(deadlineAt - Date.now());
     if (defaultTimeoutMs !== undefined) {
-      return Math.min(defaultTimeoutMs, fromDeadline);
+      return Math.min(clampTimeoutMs(defaultTimeoutMs), fromDeadline);
     }
     return fromDeadline;
   }
-  return defaultTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  return clampTimeoutMs(defaultTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
 }
 
 /**
  * Builds an AbortSignal bounded by operation.signal, operation.deadlineAt, and
  * defaultTimeoutMs using native AbortSignal.timeout and AbortSignal.any.
+ * Remaining durations are rounded to integers and clamped to Node's 32-bit timer ceiling.
  */
 export function deadlineSignal(
   operation?: DesktopPluginOperationContext,
@@ -108,27 +133,38 @@ export function deadlineSignal(
   };
 }
 
-function normalizeOriginEntry(rawEntry: string): string {
+type ParsedAllowedEntry = {
+  origin: string;
+  pathname: string;
+  normalized: string;
+};
+
+function parseAllowedEntry(rawEntry: string): ParsedAllowedEntry {
+  const safeDisplay = sanitizeUrlForError(rawEntry);
   let parsed: URL;
   try {
     parsed = new URL(rawEntry);
   } catch (cause) {
-    throw new Error(`Invalid allowed base URL "${rawEntry}".`, { cause });
+    throw new Error(`Invalid allowed base URL "${safeDisplay}".`, { cause });
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`Allowed base URL "${rawEntry}" must use http: or https:.`);
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
     throw new Error(
-      `Allowed base URL "${rawEntry}" cannot contain embedded credentials.`,
+      `Allowed base URL "${safeDisplay}" must use http: or https:.`,
     );
   }
-  return parsed.origin;
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Allowed base URL cannot contain embedded credentials.");
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+  const normalized =
+    pathname === "/" ? parsed.origin : `${parsed.origin}${pathname}`;
+  return { origin: parsed.origin, pathname, normalized };
 }
 
 /**
  * Parses a comma-separated environment allowlist of base URLs into unique
- * normalized origins, falling back to defaults when unset or empty.
+ * normalized base URLs (origin, or origin plus path prefix when non-root),
+ * falling back to defaults when unset or empty.
  */
 export function parseAllowedBaseUrls(
   envValue: string | undefined,
@@ -143,20 +179,20 @@ export function parseAllowedBaseUrls(
   }
   const source = rawItems.length > 0 ? rawItems : defaults;
   const seen = new Set<string>();
-  const origins: string[] = [];
+  const allowed: string[] = [];
   for (const item of source) {
-    const origin = normalizeOriginEntry(item);
-    if (!seen.has(origin)) {
-      seen.add(origin);
-      origins.push(origin);
+    const entry = parseAllowedEntry(item);
+    if (!seen.has(entry.normalized)) {
+      seen.add(entry.normalized);
+      allowed.push(entry.normalized);
     }
   }
-  return origins;
+  return allowed;
 }
 
 /** Options controlling validateBaseUrl enforcement. */
 export type ValidateBaseUrlOptions = {
-  /** Optional list of allowed origins or base URLs. An empty array rejects all URLs. */
+  /** Optional list of allowed origins or path-scoped base URLs. An empty array rejects all URLs. */
   allowedOrigins?: readonly string[];
   /** Allows http: URLs in addition to https: when true (defaults to false). */
   allowHttp?: boolean;
@@ -164,10 +200,65 @@ export type ValidateBaseUrlOptions = {
   preservePath?: boolean;
 };
 
+function matchesAllowedEntry(
+  candidateOrigin: string,
+  candidatePath: string,
+  entry: ParsedAllowedEntry,
+): boolean {
+  if (candidateOrigin !== entry.origin) {
+    return false;
+  }
+  if (entry.pathname === "/") {
+    return true;
+  }
+  return (
+    candidatePath === entry.pathname ||
+    candidatePath.startsWith(`${entry.pathname}/`)
+  );
+}
+
+function assertValidProtocol(protocol: string, allowHttp: boolean): void {
+  if (protocol === "https:" || (allowHttp && protocol === "http:")) {
+    return;
+  }
+  if (allowHttp) {
+    throw new Error(
+      `Base URL protocol "${protocol}" is not allowed; use https: or http:.`,
+    );
+  }
+  throw new Error(
+    `Base URL protocol "${protocol}" is not allowed; use https:.`,
+  );
+}
+
+function assertAllowedBaseUrl(
+  parsed: URL,
+  allowedOrigins: readonly string[] | undefined,
+): void {
+  if (allowedOrigins === undefined) {
+    return;
+  }
+  const entries = allowedOrigins.map((item) => parseAllowedEntry(item));
+  const matched = entries.some((entry) =>
+    matchesAllowedEntry(parsed.origin, parsed.pathname, entry),
+  );
+  if (!matched) {
+    const suffix = parsed.pathname === "/" ? "" : parsed.pathname;
+    throw new Error(
+      `Base URL "${parsed.origin}${suffix}" is not in the allowed origins list.`,
+    );
+  }
+}
+
 /**
  * Validates and normalizes a plugin base URL. Rejects embedded credentials,
  * query strings, fragments, non-HTTPS protocols (unless allowHttp is true),
- * and origins outside allowedOrigins when provided.
+ * and destinations outside allowedOrigins when provided (including path-prefix
+ * enforcement when an allowlist entry includes a non-root path).
+ *
+ * Without allowedOrigins, this validates URL syntax, protocol, and credentials
+ * without blocking private or loopback addresses so local-first Desktop users
+ * can target self-hosted on-prem services.
  */
 export function validateBaseUrl(
   rawUrl: string,
@@ -185,44 +276,24 @@ export function validateBaseUrl(
   try {
     parsed = new URL(trimmed);
   } catch (cause) {
-    throw new Error(`Invalid base URL "${trimmed}".`, { cause });
+    throw new Error(`Invalid base URL "${sanitizeUrlForError(trimmed)}".`, {
+      cause,
+    });
   }
 
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error("Base URL must not contain embedded credentials.");
   }
 
-  const allowHttp = options?.allowHttp === true;
-  if (
-    parsed.protocol !== "https:" &&
-    !(allowHttp && parsed.protocol === "http:")
-  ) {
-    if (allowHttp) {
-      throw new Error(
-        `Base URL protocol "${parsed.protocol}" is not allowed; use https: or http:.`,
-      );
-    }
-    throw new Error(
-      `Base URL protocol "${parsed.protocol}" is not allowed; use https:.`,
-    );
-  }
-
-  if (options?.allowedOrigins !== undefined) {
-    const allowed = new Set(
-      options.allowedOrigins.map((entry) => normalizeOriginEntry(entry)),
-    );
-    if (!allowed.has(parsed.origin)) {
-      throw new Error(
-        `Base URL origin "${parsed.origin}" is not in the allowed origins list.`,
-      );
-    }
-  }
+  assertValidProtocol(parsed.protocol, options?.allowHttp === true);
 
   if (options?.preservePath === true) {
     parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
   } else {
     parsed.pathname = "/";
   }
+
+  assertAllowedBaseUrl(parsed, options?.allowedOrigins);
   return parsed;
 }
 
@@ -401,21 +472,56 @@ export function parseRetryAfterMs(
   return Math.min(maxMs, deltaMs);
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function replacePercentEncodedCaseInsensitive(
+  text: string,
+  encoded: string,
+): string {
+  const pattern = escapeRegExp(encoded).replace(
+    /%([0-9A-Fa-f]{2})/g,
+    (_match, hex: string) => `%(?:${hex.toLowerCase()}|${hex.toUpperCase()})`,
+  );
+  return text.replace(new RegExp(pattern, "g"), "[REDACTED]");
+}
+
+function redactSingleSecret(text: string, secret: string): string {
+  let redacted = text.split(secret).join("[REDACTED]");
+
+  const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+  if (jsonEscaped !== secret && jsonEscaped.length > 0) {
+    redacted = redacted.split(jsonEscaped).join("[REDACTED]");
+  }
+  const slashEscaped = jsonEscaped.replace(/\//g, "\\/");
+  if (slashEscaped !== jsonEscaped && slashEscaped.length > 0) {
+    redacted = redacted.split(slashEscaped).join("[REDACTED]");
+  }
+
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret && encoded.length > 0) {
+    redacted = replacePercentEncodedCaseInsensitive(redacted, encoded);
+  }
+  const formEncoded = encoded.replace(/%20/g, "+");
+  if (formEncoded !== encoded && formEncoded.length > 0) {
+    redacted = replacePercentEncodedCaseInsensitive(redacted, formEncoded);
+  }
+
+  return redacted;
+}
+
 function redactText(
   text: string,
   secrets: readonly string[] | undefined,
 ): string {
   let redacted = text;
-  if (secrets !== undefined) {
-    for (const secret of secrets) {
-      if (secret.length === 0) {
-        continue;
-      }
-      redacted = redacted.split(secret).join("[REDACTED]");
-      const encoded = encodeURIComponent(secret);
-      if (encoded !== secret && encoded.length > 0) {
-        redacted = redacted.split(encoded).join("[REDACTED]");
-      }
+  if (secrets !== undefined && secrets.length > 0) {
+    const uniqueSorted = [...new Set(secrets)]
+      .filter((secret) => secret.length > 0)
+      .sort((a, b) => b.length - a.length);
+    for (const secret of uniqueSorted) {
+      redacted = redactSingleSecret(redacted, secret);
     }
   }
   for (const [pattern, replacement] of REDACTION_PATTERNS) {
@@ -433,8 +539,8 @@ export type FormatRedactedHttpErrorOptions = {
 };
 
 /**
- * Formats an HTTP error summary with secrets and common credential tokens
- * redacted before truncating the body excerpt.
+ * Formats an HTTP error summary with explicit secrets and common credential
+ * patterns redacted before collapsing whitespace and truncating.
  */
 export function formatRedactedHttpError(
   status: number,
@@ -442,15 +548,15 @@ export function formatRedactedHttpError(
   options?: FormatRedactedHttpErrorOptions,
 ): string {
   const maxBodyChars = options?.maxBodyChars ?? DEFAULT_MAX_ERROR_BODY_CHARS;
-  const collapsed = bodyText.replace(/\s+/g, " ").trim();
+  const redacted = redactText(bodyText, options?.secrets);
+  const collapsed = redacted.replace(/\s+/g, " ").trim();
   if (collapsed.length === 0) {
     return `HTTP ${String(status)}`;
   }
-  const redacted = redactText(collapsed, options?.secrets);
-  if (redacted.length <= maxBodyChars) {
-    return `HTTP ${String(status)}: ${redacted}`;
+  if (collapsed.length <= maxBodyChars) {
+    return `HTTP ${String(status)}: ${collapsed}`;
   }
-  return `HTTP ${String(status)}: ${redacted.slice(0, maxBodyChars)}...`;
+  return `HTTP ${String(status)}: ${collapsed.slice(0, maxBodyChars)}...`;
 }
 
 /** Options for fetchJson. */
@@ -518,37 +624,45 @@ function isTimeoutReason(error: unknown, signal: AbortSignal): boolean {
   );
 }
 
+function isRedirectMessage(text: string): boolean {
+  return /(?:unexpected|manual)\s+redirect|redirect\s+(?:mode|error|not\s+allowed)/i.test(
+    text,
+  );
+}
+
 function isRedirectError(error: unknown): boolean {
   if (!(error instanceof Error)) {
     return false;
   }
-  if (/redirect/i.test(error.message)) {
+  if (isRedirectMessage(error.message)) {
     return true;
   }
   const cause: unknown = error.cause;
-  if (cause instanceof Error && /redirect/i.test(cause.message)) {
+  if (cause instanceof Error && isRedirectMessage(cause.message)) {
     return true;
   }
   if (
     isPlainObject(cause) &&
     typeof cause.message === "string" &&
-    /redirect/i.test(cause.message)
+    isRedirectMessage(cause.message)
   ) {
     return true;
   }
   return false;
 }
 
-function computeBackoffMs(
+function isBodyLimitError(error: unknown): boolean {
+  if (error instanceof PluginHttpBodyLimitError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PluginHttpBodyLimitError";
+}
+
+function computeExponentialBackoffMs(
   attempt: number,
-  retryAfterHeader: string | null,
   baseBackoffMs: number,
   maxBackoffMs: number,
 ): number {
-  const fromHeader = parseRetryAfterMs(retryAfterHeader, maxBackoffMs);
-  if (fromHeader !== undefined) {
-    return fromHeader;
-  }
   const exponential = Math.min(
     maxBackoffMs,
     baseBackoffMs * 2 ** (attempt - 1),
@@ -576,29 +690,152 @@ function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function buildRequestInit(
-  method: string,
+type PreparedFetchRequest = {
+  method: string;
+  headers: Headers;
+  body: BodyInit | null | undefined;
+  maxAttempts: number;
+  maxBytes: number;
+  baseBackoffMs: number;
+  maxBackoffMs: number;
+};
+
+function validateFiniteNonNegative(
+  value: number,
+  name: string,
+): string | undefined {
+  if (!Number.isFinite(value) || value < 0) {
+    return `${name} must be a finite non-negative number.`;
+  }
+  return undefined;
+}
+
+function validateNumericFetchOptions(
   options: FetchJsonOptions | undefined,
-  signal: AbortSignal,
-): RequestInit {
-  const headers = new Headers(options?.headers);
+):
+  | { ok: true; maxBytes: number; baseBackoffMs: number; maxBackoffMs: number }
+  | { ok: false; error: string } {
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes < 0) {
+    return { ok: false, error: "maxBytes must be a non-negative integer." };
+  }
+  const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+  const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const baseError = validateFiniteNonNegative(baseBackoffMs, "baseBackoffMs");
+  if (baseError !== undefined) {
+    return { ok: false, error: baseError };
+  }
+  const maxError = validateFiniteNonNegative(maxBackoffMs, "maxBackoffMs");
+  if (maxError !== undefined) {
+    return { ok: false, error: maxError };
+  }
+  if (
+    options?.timeoutMs !== undefined &&
+    (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)
+  ) {
+    return { ok: false, error: "timeoutMs must be a positive finite number." };
+  }
+  return { ok: true, maxBytes, baseBackoffMs, maxBackoffMs };
+}
+
+function prepareHeadersAndBody(
+  options: FetchJsonOptions | undefined,
+):
+  | { ok: true; headers: Headers; body: BodyInit | null | undefined }
+  | { ok: false; error: string } {
+  if (
+    options?.body !== undefined &&
+    options.body !== null &&
+    options.jsonBody !== undefined
+  ) {
+    return { ok: false, error: "Provide either body or jsonBody, not both." };
+  }
+
+  let headers: Headers;
+  try {
+    headers = new Headers(options?.headers);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Invalid headers.";
+    return { ok: false, error: message };
+  }
   if (!headers.has("accept")) {
     headers.set("accept", "application/json");
   }
+
   let body: BodyInit | null | undefined = options?.body;
   if (options?.jsonBody !== undefined) {
     if (!headers.has("content-type")) {
       headers.set("content-type", "application/json");
     }
-    body = JSON.stringify(options.jsonBody);
+    try {
+      body = JSON.stringify(options.jsonBody);
+    } catch (error) {
+      let message = "Failed to serialize jsonBody.";
+      if (error instanceof Error) {
+        message = error.message;
+      }
+      return { ok: false, error: message };
+    }
   }
+  return { ok: true, headers, body };
+}
+
+function prepareFetchRequest(
+  options: FetchJsonOptions | undefined,
+): { ok: true; value: PreparedFetchRequest } | { ok: false; error: string } {
+  const numeric = validateNumericFetchOptions(options);
+  if (!numeric.ok) {
+    return numeric;
+  }
+  const payload = prepareHeadersAndBody(options);
+  if (!payload.ok) {
+    return payload;
+  }
+
+  const method = (options?.method ?? "GET").toUpperCase();
+  const isReplayableBody = !(payload.body instanceof ReadableStream);
+  const canRetry =
+    isReplayableBody &&
+    (options?.idempotent === true || method === "GET" || method === "HEAD");
+  let maxRetries = 0;
+  if (canRetry) {
+    maxRetries = options?.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+      return {
+        ok: false,
+        error: "maxRetries must be a non-negative integer.",
+      };
+    }
+  }
+
   return {
-    method,
-    headers,
-    body,
-    redirect: "error",
-    signal,
+    ok: true,
+    value: {
+      method,
+      headers: payload.headers,
+      body: payload.body,
+      maxAttempts: 1 + maxRetries,
+      maxBytes: numeric.maxBytes,
+      baseBackoffMs: numeric.baseBackoffMs,
+      maxBackoffMs: numeric.maxBackoffMs,
+    },
   };
+}
+
+function extractCauseDetail(error: Error): string | undefined {
+  const cause: unknown = error.cause;
+  if (cause instanceof Error && cause.message.length > 0) {
+    return cause.message;
+  }
+  if (isPlainObject(cause)) {
+    if (typeof cause.message === "string" && cause.message.length > 0) {
+      return cause.message;
+    }
+    if (typeof cause.code === "string" && cause.code.length > 0) {
+      return cause.code;
+    }
+  }
+  return undefined;
 }
 
 function formatThrownFetchError(
@@ -607,8 +844,10 @@ function formatThrownFetchError(
   secrets: readonly string[] | undefined,
   attempts: number,
 ): FetchJsonResult {
-  if (error instanceof PluginHttpBodyLimitError) {
-    return { ok: false, status: 0, error: error.message, attempts };
+  if (isBodyLimitError(error)) {
+    const message =
+      error instanceof Error ? error.message : "Response body exceeded limit.";
+    return { ok: false, status: 0, error: message, attempts };
   }
   if (isRedirectError(error)) {
     return {
@@ -626,8 +865,15 @@ function formatThrownFetchError(
     }
     return { ok: false, status: 0, error: message, attempts, timedOut };
   }
-  const rawMessage =
-    error instanceof Error ? error.message : "Network request failed.";
+  let rawMessage = "Network request failed.";
+  if (error instanceof Error) {
+    const causeDetail = extractCauseDetail(error);
+    if (causeDetail !== undefined && !error.message.includes(causeDetail)) {
+      rawMessage = `${error.message} (${causeDetail})`;
+    } else {
+      rawMessage = error.message;
+    }
+  }
   return {
     ok: false,
     status: 0,
@@ -636,13 +882,37 @@ function formatThrownFetchError(
   };
 }
 
+function capRedactedBodyText(
+  bodyText: string,
+  secrets: readonly string[] | undefined,
+): string {
+  const redacted = redactText(bodyText, secrets);
+  if (redacted.length <= MAX_RETURNED_BODY_TEXT_CHARS) {
+    return redacted;
+  }
+  return `${redacted.slice(0, MAX_RETURNED_BODY_TEXT_CHARS)}...`;
+}
+
 async function handleResponse(
   response: Response,
+  method: string,
   maxBytes: number,
   signal: AbortSignal,
   options: FetchJsonOptions | undefined,
   attempts: number,
 ): Promise<FetchJsonResult> {
+  if (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      ok: false,
+      status: 0,
+      error: "HTTP redirects are not allowed.",
+      attempts,
+    };
+  }
   const bodyText = await readBoundedText(response, maxBytes, signal);
   if (!response.ok) {
     return {
@@ -652,14 +922,15 @@ async function handleResponse(
       error: formatRedactedHttpError(response.status, bodyText, {
         secrets: options?.secrets,
       }),
-      bodyText: redactText(bodyText, options?.secrets),
+      bodyText: capRedactedBodyText(bodyText, options?.secrets),
       attempts,
     };
   }
-  if (
-    (response.status === 204 || options?.allowEmptyBody === true) &&
-    bodyText.trim().length === 0
-  ) {
+  const emptyAllowed =
+    method === "HEAD" ||
+    EMPTY_BODY_STATUSES.has(response.status) ||
+    options?.allowEmptyBody === true;
+  if (emptyAllowed && bodyText.trim().length === 0) {
     return {
       ok: true,
       status: response.status,
@@ -675,7 +946,7 @@ async function handleResponse(
       status: response.status,
       headers: response.headers,
       error: parsed.error,
-      bodyText: redactText(bodyText, options?.secrets),
+      bodyText: capRedactedBodyText(bodyText, options?.secrets),
       attempts,
     };
   }
@@ -688,6 +959,109 @@ async function handleResponse(
   };
 }
 
+function resolveRetryDelayMs(
+  response: Response,
+  attempt: number,
+  prepared: PreparedFetchRequest,
+  deadlineAtMs: number,
+): number | undefined {
+  const retryAfter = parseRetryAfterMs(
+    response.headers.get("retry-after"),
+    DEFAULT_MAX_RETRY_AFTER_MS,
+  );
+  const delayMs =
+    retryAfter ??
+    computeExponentialBackoffMs(
+      attempt,
+      prepared.baseBackoffMs,
+      prepared.maxBackoffMs,
+    );
+  const remainingBudgetMs = deadlineAtMs - Date.now();
+  if (delayMs > prepared.maxBackoffMs || delayMs >= remainingBudgetMs) {
+    return undefined;
+  }
+  return delayMs;
+}
+
+type FetchAttemptOutcome =
+  { retry: true; delayMs: number } | { retry: false; result: FetchJsonResult };
+
+async function runSingleFetchAttempt(
+  url: string | URL,
+  fetchFn: typeof fetch,
+  prepared: PreparedFetchRequest,
+  options: FetchJsonOptions | undefined,
+  signal: AbortSignal,
+  attempt: number,
+  deadlineAtMs: number,
+): Promise<FetchAttemptOutcome> {
+  const hasMoreAttempts = attempt < prepared.maxAttempts;
+  try {
+    const response = await fetchFn(url, {
+      method: prepared.method,
+      headers: new Headers(prepared.headers),
+      body: prepared.body,
+      redirect: "error",
+      signal,
+    });
+    if (hasMoreAttempts && RETRYABLE_HTTP_STATUSES.has(response.status)) {
+      const delayMs = resolveRetryDelayMs(
+        response,
+        attempt,
+        prepared,
+        deadlineAtMs,
+      );
+      if (delayMs !== undefined) {
+        await response.body?.cancel().catch(() => undefined);
+        return { retry: true, delayMs };
+      }
+    }
+    const result = await handleResponse(
+      response,
+      prepared.method,
+      prepared.maxBytes,
+      signal,
+      options,
+      attempt,
+    );
+    return { retry: false, result };
+  } catch (error) {
+    const nonRetryable =
+      !hasMoreAttempts ||
+      isBodyLimitError(error) ||
+      isRedirectError(error) ||
+      isAbortOrTimeoutError(error, signal);
+    if (nonRetryable) {
+      return {
+        retry: false,
+        result: formatThrownFetchError(
+          error,
+          signal,
+          options?.secrets,
+          attempt,
+        ),
+      };
+    }
+    const delayMs = computeExponentialBackoffMs(
+      attempt,
+      prepared.baseBackoffMs,
+      prepared.maxBackoffMs,
+    );
+    if (delayMs >= deadlineAtMs - Date.now()) {
+      return {
+        retry: false,
+        result: formatThrownFetchError(
+          error,
+          signal,
+          options?.secrets,
+          attempt,
+        ),
+      };
+    }
+    return { retry: true, delayMs };
+  }
+}
+
 /**
  * Fetches JSON with strict safety defaults: redirect: "error", a single shared
  * deadline across headers, retries, and body read, bounded response size,
@@ -698,86 +1072,52 @@ export async function fetchJson(
   url: string | URL,
   options?: FetchJsonOptions,
 ): Promise<FetchJsonResult> {
-  const method = (options?.method ?? "GET").toUpperCase();
-  const canRetry =
-    options?.idempotent === true || method === "GET" || method === "HEAD";
-  let maxRetries = 0;
-  if (canRetry) {
-    maxRetries = options?.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const preparedResult = prepareFetchRequest(options);
+  if (!preparedResult.ok) {
+    return {
+      ok: false,
+      status: 0,
+      error: preparedResult.error,
+      attempts: 0,
+    };
   }
-  const maxAttempts = Math.max(1, 1 + maxRetries);
-  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
-  const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const prepared = preparedResult.value;
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
 
-  const deadline = deadlineSignal(
-    options?.operation,
-    options?.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS,
-  );
+  const deadline = deadlineSignal(options?.operation, options?.timeoutMs);
   const { signal } = deadline;
+  const deadlineAtMs = Date.now() + deadline.remainingMs;
 
   try {
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      const hasMoreAttempts = attempt < maxAttempts;
+    for (let attempt = 1; attempt <= prepared.maxAttempts; attempt += 1) {
+      const outcome = await runSingleFetchAttempt(
+        url,
+        fetchFn,
+        prepared,
+        options,
+        signal,
+        attempt,
+        deadlineAtMs,
+      );
+      if (!outcome.retry) {
+        return outcome.result;
+      }
       try {
-        const init = buildRequestInit(method, options, signal);
-        const response = await fetchFn(url, init);
-        if (hasMoreAttempts && RETRYABLE_HTTP_STATUSES.has(response.status)) {
-          const delayMs = computeBackoffMs(
-            attempt,
-            response.headers.get("retry-after"),
-            baseBackoffMs,
-            maxBackoffMs,
-          );
-          await response.body?.cancel().catch(() => undefined);
-          await sleepWithSignal(delayMs, signal);
-          continue;
-        }
-        return await handleResponse(
-          response,
-          maxBytes,
+        await sleepWithSignal(outcome.delayMs, signal);
+      } catch (sleepError) {
+        return formatThrownFetchError(
+          sleepError,
           signal,
-          options,
+          options?.secrets,
           attempt,
         );
-      } catch (error) {
-        const nonRetryable =
-          !hasMoreAttempts ||
-          error instanceof PluginHttpBodyLimitError ||
-          isRedirectError(error) ||
-          isAbortOrTimeoutError(error, signal);
-        if (nonRetryable) {
-          return formatThrownFetchError(
-            error,
-            signal,
-            options?.secrets,
-            attempt,
-          );
-        }
-        const delayMs = computeBackoffMs(
-          attempt,
-          null,
-          baseBackoffMs,
-          maxBackoffMs,
-        );
-        try {
-          await sleepWithSignal(delayMs, signal);
-        } catch (sleepError) {
-          return formatThrownFetchError(
-            sleepError,
-            signal,
-            options?.secrets,
-            attempt,
-          );
-        }
       }
     }
     return {
       ok: false,
       status: 0,
       error: "HTTP request failed after all retry attempts.",
-      attempts: maxAttempts,
+      attempts: prepared.maxAttempts,
     };
   } finally {
     deadline.cleanup();

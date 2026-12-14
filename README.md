@@ -6,7 +6,7 @@ This package keeps runtime dependencies minimal (`zod` only) while defining the 
 
 ## Installation
 
-Requires Node.js 22 or newer.
+Requires Node.js 22.12 or newer.
 
 ```sh
 npm install @bitsentry/plugin-sdk
@@ -14,7 +14,7 @@ npm install @bitsentry/plugin-sdk
 
 ## Subpath Exports
 
-- `@bitsentry/plugin-sdk`: strict Zod schemas, TypeScript types, `CURRENT_PLUGIN_CONTRACT_VERSION`, `pluginSuccess`, `pluginError`, `toPluginDescriptor`, `buildPluginInputSchema`, `validatePluginManifestSafety`, `assertPluginManifestSafety`, unified JSON validators, and persistence contract helpers.
+- `@bitsentry/plugin-sdk`: strict Zod schemas, TypeScript types, `CURRENT_PLUGIN_CONTRACT_VERSION`, `assertSupportedPluginContractVersion`, `pluginSuccess`, `pluginError`, `toPluginDescriptor`, `buildPluginInputSchema`, `validatePluginManifestSafety`, `assertPluginManifestSafety`, unified JSON validators, and persistence contract helpers.
 - `@bitsentry/plugin-sdk/http`: pure Node 22 Web API HTTP helpers (`deadlineSignal`, `parseAllowedBaseUrls`, `validateBaseUrl`, `readBoundedText`, `parseJsonSafely`, `parseRetryAfterMs`, `formatRedactedHttpError`, `fetchJson`).
 - `@bitsentry/plugin-sdk/parsers`: safe unknown-input parsers (`isPlainRecord`, `readRecord`, `readOptionalRecord`, `readString`, `readOptionalString`, `requireString`, `readStringArray`, `boundedInteger`, `parseIsoDate`, `expandDottedKeysSafe`).
 - `@bitsentry/plugin-sdk/testing`: behavioral test helpers (`createTestOperationContext`, `createTestHostContext`, `createTestActionContext`, `createJsonResponse`, `createTextResponse`, `createStubFetch`).

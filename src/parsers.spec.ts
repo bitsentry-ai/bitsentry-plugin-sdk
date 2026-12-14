@@ -50,6 +50,7 @@ describe("@bitsentry/plugin-sdk/parsers", () => {
     expect(boundedInteger(500, 20, 100)).toBe(100);
     expect(boundedInteger(-5, 20, 100)).toBe(1);
     expect(boundedInteger(0, 20, 100, 0)).toBe(0);
+    expect(Object.is(boundedInteger(-0.5, 5, 10, -5), 0)).toBe(true);
     expect(boundedInteger(12.9, 20, 100)).toBe(12);
     expect(boundedInteger(Number.NaN, 20, 100)).toBe(20);
     expect(boundedInteger("50", 20, 100)).toBe(20);
@@ -61,6 +62,9 @@ describe("@bitsentry/plugin-sdk/parsers", () => {
 
     const dateOnly = parseIsoDate("2026-02-28");
     expect(dateOnly?.getUTCFullYear()).toBe(2026);
+
+    const earlyYear = parseIsoDate("0050-01-01");
+    expect(earlyYear?.getUTCFullYear()).toBe(50);
 
     const fromDate = parseIsoDate(new Date("2026-05-01T00:00:00Z"));
     expect(fromDate?.toISOString()).toBe("2026-05-01T00:00:00.000Z");
@@ -110,6 +114,12 @@ describe("@bitsentry/plugin-sdk/parsers", () => {
     expect(() =>
       expandDottedKeysSafe({ "a.prototype.polluted": true }),
     ).toThrow('Disallowed reserved object key "prototype"');
+    const nestedProto: unknown = JSON.parse('{"__proto__":{"polluted":true}}');
+    expect(() =>
+      expandDottedKeysSafe({
+        agent: { meta: nestedProto },
+      }),
+    ).toThrow('Disallowed reserved object key "__proto__"');
     expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
   });
 });

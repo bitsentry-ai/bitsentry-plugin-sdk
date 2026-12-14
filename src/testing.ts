@@ -136,6 +136,45 @@ function resolveRequestMethod(
   return "GET";
 }
 
+function resolveRequestHeaders(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): Headers {
+  if (init?.headers !== undefined) {
+    return new Headers(init.headers);
+  }
+  if (input instanceof Request) {
+    return new Headers(input.headers);
+  }
+  return new Headers();
+}
+
+function resolveRequestSignal(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): AbortSignal | null | undefined {
+  if (init?.signal !== undefined) {
+    return init.signal;
+  }
+  if (input instanceof Request) {
+    return input.signal;
+  }
+  return undefined;
+}
+
+function resolveRequestRedirect(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): RequestRedirect | undefined {
+  if (init?.redirect !== undefined) {
+    return init.redirect;
+  }
+  if (input instanceof Request) {
+    return input.redirect;
+  }
+  return undefined;
+}
+
 function resolveRequestBody(init: RequestInit | undefined): string | null {
   if (init?.body === undefined || init.body === null) {
     return null;
@@ -206,8 +245,8 @@ async function resolveStep(
 
 /**
  * Creates a fetch stub for behavioral tests that records requests, honors
- * AbortSignal cancellation during delays, and enforces redirect: "error" on 3xx
- * responses just like Node's native fetch.
+ * Request object properties and AbortSignal cancellation during delays, and
+ * enforces redirect: "error" on 3xx responses just like Node's native fetch.
  */
 export function createStubFetch(
   stepsOrHandler: readonly StubFetchStep[] | StubFetchHandler,
@@ -222,10 +261,10 @@ export function createStubFetch(
     const call: StubFetchCall = {
       url: resolveRequestUrl(input),
       method: resolveRequestMethod(input, init),
-      headers: new Headers(init?.headers),
+      headers: resolveRequestHeaders(input, init),
       body: resolveRequestBody(init),
-      signal: init?.signal,
-      redirect: init?.redirect,
+      signal: resolveRequestSignal(input, init),
+      redirect: resolveRequestRedirect(input, init),
     };
     calls.push(call);
 
@@ -247,7 +286,9 @@ export function createStubFetch(
     }
 
     if (call.redirect === "error" && REDIRECT_STATUSES.has(response.status)) {
-      throw new TypeError("Unexpected redirect response.");
+      throw new TypeError("fetch failed", {
+        cause: new Error("unexpected redirect"),
+      });
     }
     return response;
   };

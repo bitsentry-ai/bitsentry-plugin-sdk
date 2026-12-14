@@ -166,17 +166,36 @@ describe("@bitsentry/plugin-sdk/eslint custom rules", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("rejects relaxed extraRules and broad ignores in createPluginEslintConfig", () => {
+    expect(() =>
+      createPluginEslintConfig({
+        tsconfigRootDir: process.cwd(),
+        extraRules: { "local/no-comments": "off" },
+      }),
+    ).toThrow("Relaxing ESLint rule");
+
+    expect(() =>
+      createPluginEslintConfig({
+        tsconfigRootDir: process.cwd(),
+        ignores: ["src/**"],
+      }),
+    ).toThrow("Broad ignore pattern");
+  });
 });
 
 describe("@bitsentry/plugin-sdk checkLintEscapes", () => {
-  it("detects inline directives, suppression files, suppression flags, and relaxed config rules", () => {
+  it("detects inline directives, suppression files, suppression flags, and relaxed config rules including nested configs and indirection", () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), "plugin-sdk-escapes-"));
     try {
       mkdirSync(path.join(tempDir, "src"), { recursive: true });
+      mkdirSync(path.join(tempDir, "packages", "sub"), { recursive: true });
       writeFileSync(path.join(tempDir, "eslint-suppressions.json"), "{}\n");
       writeFileSync(
         path.join(tempDir, "package.json"),
-        JSON.stringify({ scripts: { lint: "eslint . --suppress-all" } }),
+        JSON.stringify({
+          scripts: { lint: 'eslint . --rule \'{"local/no-comments":"off"}\'' },
+        }),
       );
       const disableDirective = ["eslint", "disable-next-line"].join("-");
       writeFileSync(
@@ -184,8 +203,12 @@ describe("@bitsentry/plugin-sdk checkLintEscapes", () => {
         `// ${disableDirective} local/no-comments\nexport const x = 1;\n`,
       );
       writeFileSync(
-        path.join(tempDir, "eslint.config.mjs"),
-        'export default [{ rules: { "local/no-comments": "off" } }];\n',
+        path.join(tempDir, "packages", "sub", "eslint.config.mjs"),
+        [
+          'const OFF = "off";',
+          'const extraRules = { ["local/no-comments"]: OFF };',
+          "export default [{ linterOptions: { noInlineConfig: false }, extraRules }];",
+        ].join("\n"),
       );
 
       const result = checkLintEscapes(tempDir);
@@ -206,6 +229,11 @@ describe("@bitsentry/plugin-sdk checkLintEscapes", () => {
       expect(
         result.problems.some((line) =>
           line.includes('Relaxed ESLint rule override "local/no-comments"'),
+        ),
+      ).toBe(true);
+      expect(
+        result.problems.some((line) =>
+          line.includes("Disabling linterOptions.noInlineConfig"),
         ),
       ).toBe(true);
     } finally {

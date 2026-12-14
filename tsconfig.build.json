@@ -9,5 +9,11 @@
     "rootDir": "./src"
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["dist", "node_modules", "src/**/*.spec.ts", "src/eslint/index.ts"]
+  "exclude": [
+    "dist",
+    "node_modules",
+    "src/**/*.spec.ts",
+    "src/eslint/index.ts",
+    "src/eslint/rules/**"
+  ]
 }

@@ -304,8 +304,8 @@ export type DesktopPluginDescriptor = z.infer<
   typeof desktopPluginDescriptorSchema
 >;
 
-/** Strict schema for installing a desktop plugin from a base64 artifact. */
-export const desktopPluginInstallFromArtifactRequestSchema = z.strictObject({
+/** Schema for installing a desktop plugin from a base64 artifact. */
+export const desktopPluginInstallFromArtifactRequestSchema = z.object({
   artifactBase64: z.string().min(1),
   installRoot: z.string().min(1).optional(),
 });
@@ -315,8 +315,8 @@ export type DesktopPluginInstallFromArtifactRequest = z.infer<
   typeof desktopPluginInstallFromArtifactRequestSchema
 >;
 
-/** Strict schema for the result of installing a desktop plugin from an artifact. */
-export const desktopPluginInstallFromArtifactResultSchema = z.strictObject({
+/** Schema for the result of installing a desktop plugin from an artifact. */
+export const desktopPluginInstallFromArtifactResultSchema = z.object({
   pluginId: z.string().min(1),
   installedPath: z.string().min(1),
   extractedEntryPath: z.string().min(1),
@@ -328,8 +328,8 @@ export type DesktopPluginInstallFromArtifactResult = z.infer<
   typeof desktopPluginInstallFromArtifactResultSchema
 >;
 
-/** Strict schema for a plugin action execution request. */
-export const desktopPluginExecutionRequestSchema = z.strictObject({
+/** Schema for a plugin action execution request (connectionConfig remains strict). */
+export const desktopPluginExecutionRequestSchema = z.object({
   connectionConfig: z
     .strictObject({
       version: z.number().int().positive(),
@@ -347,8 +347,8 @@ export type DesktopPluginExecutionRequest = z.infer<
   typeof desktopPluginExecutionRequestSchema
 >;
 
-/** Strict schema for a normalized plugin action execution result. */
-export const desktopPluginExecutionResultSchema = z.strictObject({
+/** Schema for a normalized plugin action execution result. */
+export const desktopPluginExecutionResultSchema = z.object({
   pluginId: z.string().min(1),
   actionId: z.string().min(1),
   ok: z.boolean(),
@@ -623,6 +623,22 @@ export function toPluginDescriptor(
   });
 }
 
+/**
+ * Verifies that a plugin descriptor's optional metadata.contractVersion does
+ * not exceed the host's supported contract version.
+ */
+export function assertSupportedPluginContractVersion(
+  descriptor: DesktopPluginDescriptor,
+  maxSupportedVersion = CURRENT_PLUGIN_CONTRACT_VERSION,
+): void {
+  const declared = descriptor.metadata?.contractVersion;
+  if (declared !== undefined && declared > maxSupportedVersion) {
+    throw new Error(
+      `Plugin "${descriptor.id}" requires contract version ${String(declared)}, but this host supports up to ${String(maxSupportedVersion)}. Update BitSentry Desktop.`,
+    );
+  }
+}
+
 /** Options controlling plugin input schema strictness. */
 export type BuildPluginInputSchemaOptions = {
   /** When true, rejects unknown keys (matching host write validation). Defaults to false (looseObject). */
@@ -652,7 +668,7 @@ function buildSingleFieldSchema(
       schema = z.array(z.string());
       break;
     case "string":
-      if (field.enumValues !== undefined) {
+      if (field.enumValues !== undefined && field.enumValues.length > 0) {
         const enumValues = field.enumValues;
         schema = z.enum(enumValues, {
           error: () =>
@@ -665,7 +681,8 @@ function buildSingleFieldSchema(
   }
 
   if (field.defaultValue !== undefined) {
-    return schema.default(structuredClone(field.defaultValue));
+    const defaultValue = field.defaultValue;
+    return schema.default(() => structuredClone(defaultValue));
   }
   if (!field.required) {
     return schema.optional();
@@ -675,28 +692,73 @@ function buildSingleFieldSchema(
 
 /**
  * Builds a Zod object schema for a plugin action's fields, matching host input
- * validation semantics (looseObject by default, or strictObject when strict is true).
+ * validation semantics (looseObject by default, or strictObject when strict is
+ * true), with fresh cloned defaults per parse and reserved-key rejection.
  */
 export function buildPluginInputSchema(
   fields: readonly DesktopPluginFieldDefinition[],
   options?: BuildPluginInputSchemaOptions,
-): z.ZodObject<Record<string, z.ZodType>> {
+): z.ZodType<Record<string, unknown>> {
   const shape: Record<string, z.ZodType> = {};
+  const seenKeys = new Set<string>();
   for (const field of fields) {
     if (RESERVED_OBJECT_KEYS.has(field.key)) {
       throw new Error(
         `Field key "${field.key}" is a reserved object key and cannot be used.`,
       );
     }
+    if (seenKeys.has(field.key)) {
+      throw new Error(`Duplicate field key "${field.key}".`);
+    }
+    seenKeys.add(field.key);
     shape[field.key] = buildSingleFieldSchema(field);
   }
   if (options?.strict === true) {
     return z.strictObject(shape);
   }
-  return z.looseObject(shape);
+  return z.looseObject(shape).superRefine((value, context) => {
+    for (const key of Object.keys(value)) {
+      if (RESERVED_OBJECT_KEYS.has(key)) {
+        context.addIssue({
+          code: "custom",
+          path: [key],
+          message: `Reserved object key "${key}" is not allowed in plugin input.`,
+        });
+      }
+    }
+  });
 }
 
-const MUTATING_LEADING_VERBS = new Set([
+const READ_LEADING_VERBS = new Set([
+  "check",
+  "count",
+  "describe",
+  "diff",
+  "download",
+  "export",
+  "fetch",
+  "find",
+  "get",
+  "health",
+  "inspect",
+  "list",
+  "lookup",
+  "ping",
+  "preview",
+  "probe",
+  "query",
+  "read",
+  "search",
+  "show",
+  "status",
+  "test",
+  "validate",
+  "verify",
+  "view",
+  "whoami",
+]);
+
+const MUTATING_VERBS = new Set([
   "ack",
   "acknowledge",
   "add",
@@ -705,7 +767,9 @@ const MUTATING_LEADING_VERBS = new Set([
   "archive",
   "assign",
   "attach",
+  "block",
   "cancel",
+  "clear",
   "clone",
   "close",
   "comment",
@@ -720,64 +784,96 @@ const MUTATING_LEADING_VERBS = new Set([
   "edit",
   "enable",
   "escalate",
+  "exchange",
+  "exec",
   "execute",
   "flush",
+  "grant",
   "import",
+  "insert",
+  "install",
   "invite",
+  "invoke",
+  "kill",
   "label",
   "link",
+  "lock",
   "merge",
+  "migrate",
   "modify",
   "move",
   "mute",
   "patch",
+  "pause",
   "post",
   "publish",
   "purge",
   "put",
+  "reboot",
+  "refresh",
   "reject",
   "remediate",
   "remove",
   "rename",
   "reopen",
+  "replace",
   "reply",
   "reset",
   "resolve",
   "restart",
+  "restore",
+  "resume",
+  "revert",
   "revoke",
   "rollback",
   "rotate",
   "run",
+  "save",
+  "scale",
   "send",
   "set",
+  "shutdown",
   "silence",
   "start",
   "stop",
+  "submit",
   "sync",
   "tag",
+  "terminate",
   "transition",
   "trigger",
+  "truncate",
   "unarchive",
+  "uninstall",
   "unlabel",
   "unlink",
   "unmute",
   "unpublish",
   "untag",
   "update",
+  "upgrade",
   "upload",
   "upsert",
+  "wipe",
   "write",
 ]);
 
-const DESTRUCTIVE_LEADING_VERBS = new Set([
+const DESTRUCTIVE_VERBS = new Set([
   "delete",
   "destroy",
   "drop",
+  "kill",
   "purge",
+  "reboot",
   "remove",
   "reset",
   "revoke",
   "rollback",
+  "shutdown",
+  "terminate",
+  "truncate",
+  "uninstall",
+  "wipe",
 ]);
 
 const MIN_DESTRUCTIVE_DESCRIPTION_LENGTH = 10;
@@ -795,11 +891,51 @@ export type PluginManifestSafetyResult = {
   issues: PluginManifestSafetyIssue[];
 };
 
-function leadingVerbOf(actionId: string): string {
-  const normalized = actionId
+function tokenizeActionId(actionId: string): string[] {
+  const splitCamel = actionId
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .toLowerCase();
-  return normalized.split(/[_.\-/]+/).at(0) ?? "";
+  return splitCamel.split(/[_.\-/:]+/).filter((token) => token.length > 0);
+}
+
+function findMutatingVerb(tokens: readonly string[]): string | undefined {
+  const first = tokens.at(0);
+  if (first === undefined) {
+    return undefined;
+  }
+  if (MUTATING_VERBS.has(first)) {
+    return first;
+  }
+  const startsWithReadVerb = READ_LEADING_VERBS.has(first);
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!MUTATING_VERBS.has(token)) {
+      continue;
+    }
+    if (!startsWithReadVerb) {
+      return token;
+    }
+    const previous = tokens[index - 1];
+    if (previous === "and" || previous === "or") {
+      return token;
+    }
+  }
+  return undefined;
+}
+
+function hasDestructiveVerb(tokens: readonly string[]): boolean {
+  const first = tokens.at(0);
+  if (first === undefined) {
+    return false;
+  }
+  if (DESTRUCTIVE_VERBS.has(first)) {
+    return true;
+  }
+  if (READ_LEADING_VERBS.has(first)) {
+    return false;
+  }
+  return tokens.some((token) => DESTRUCTIVE_VERBS.has(token));
 }
 
 function checkFieldKeys(
@@ -835,18 +971,19 @@ function checkActionSafety(
   const actionPath = `actions[${String(index)}](${action.id})`;
   checkFieldKeys(action.fields, `${actionPath}.fields`, issues);
 
-  const verb = leadingVerbOf(action.id);
-  if (action.riskLevel === "read" && MUTATING_LEADING_VERBS.has(verb)) {
+  const tokens = tokenizeActionId(action.id);
+  const mutatingVerb = findMutatingVerb(tokens);
+  if (action.riskLevel === "read" && mutatingVerb !== undefined) {
     issues.push({
       code: "mutating_action_marked_read",
       path: `${actionPath}.riskLevel`,
-      message: `Action "${action.id}" uses mutating verb "${verb}" and must declare riskLevel "write".`,
+      message: `Action "${action.id}" uses mutating verb "${mutatingVerb}" and must declare riskLevel "write".`,
     });
   }
 
   if (
     action.riskLevel === "write" &&
-    DESTRUCTIVE_LEADING_VERBS.has(verb) &&
+    hasDestructiveVerb(tokens) &&
     action.description.trim().length < MIN_DESTRUCTIVE_DESCRIPTION_LENGTH
   ) {
     issues.push({
@@ -866,6 +1003,11 @@ function checkPersistenceSafety(
   if (persistence === undefined) {
     return;
   }
+  checkFieldKeys(
+    persistence.configFields,
+    "metadata.persistence.configFields",
+    issues,
+  );
   const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
   for (const field of persistence.configFields) {
     if (authKeys.has(field.key)) {
@@ -929,8 +1071,9 @@ export function validatePluginManifestSafety(
         path: `actions[${String(index)}].id`,
         message: `Duplicate action id "${action.id}".`,
       });
+    } else {
+      actionsById.set(action.id, action);
     }
-    actionsById.set(action.id, action);
     checkActionSafety(action, index, issues);
   }
 

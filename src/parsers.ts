@@ -1,4 +1,8 @@
-import { isPlainObject, RESERVED_OBJECT_KEYS } from "./json.js";
+import {
+  DEFAULT_MAX_JSON_DEPTH,
+  isPlainObject,
+  RESERVED_OBJECT_KEYS,
+} from "./json.js";
 
 const ISO_DATE_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
@@ -102,8 +106,11 @@ export function boundedInteger(
   max: number,
   min = 1,
 ): number {
+  const lower = Math.min(min, max);
+  const upper = Math.max(min, max);
   if (typeof value === "number" && Number.isFinite(value)) {
-    return Math.max(min, Math.min(max, Math.trunc(value)));
+    const clamped = Math.max(lower, Math.min(upper, Math.trunc(value)));
+    return clamped === 0 ? 0 : clamped;
   }
   return fallback;
 }
@@ -116,7 +123,9 @@ function isValidCalendarDate(
   if (month < 1 || month > 12 || day < 1 || day > 31) {
     return false;
   }
-  const probe = new Date(Date.UTC(year, month - 1, day));
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
+  probe.setUTCHours(0, 0, 0, 0);
   return (
     probe.getUTCFullYear() === year &&
     probe.getUTCMonth() === month - 1 &&
@@ -148,6 +157,8 @@ function isValidTimeParts(
 /**
  * Parses a valid ISO-8601 date or timestamp string (or valid Date instance),
  * returning undefined for malformed strings or rolled-over calendar dates.
+ * Date-only strings parse as UTC midnight; timestamps without an explicit
+ * offset follow ECMAScript local-time semantics.
  */
 export function parseIsoDate(value: unknown): Date | undefined {
   if (value instanceof Date) {
@@ -180,12 +191,15 @@ export function parseIsoDate(value: unknown): Date | undefined {
   return parsed;
 }
 
-function createSafeRecord(): Record<string, unknown> {
+function createSafeRecord(owned: WeakSet<object>): Record<string, unknown> {
   const created: unknown = Object.create(null);
   if (isPlainRecord(created)) {
+    owned.add(created);
     return created;
   }
-  return {};
+  const fallback: Record<string, unknown> = {};
+  owned.add(fallback);
+  return fallback;
 }
 
 function assertSafeKey(key: string): void {
@@ -196,36 +210,78 @@ function assertSafeKey(key: string): void {
   }
 }
 
-function cloneToSafeRecord(
-  source: Record<string, unknown>,
-): Record<string, unknown> {
-  const copy = createSafeRecord();
-  for (const [key, entry] of Object.entries(source)) {
-    assertSafeKey(key);
-    copy[key] = entry;
+function sanitizeNestedValue(
+  value: unknown,
+  owned: WeakSet<object>,
+  seen: Set<object>,
+  depth: number,
+): unknown {
+  if (depth > DEFAULT_MAX_JSON_DEPTH) {
+    throw new Error(
+      `Nested value exceeds maximum depth of ${String(DEFAULT_MAX_JSON_DEPTH)} in dotted key expansion.`,
+    );
   }
-  return copy;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new Error("Circular reference in dotted key expansion.");
+    }
+    seen.add(value);
+    try {
+      return value.map((item) =>
+        sanitizeNestedValue(item, owned, seen, depth + 1),
+      );
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  if (seen.has(value)) {
+    throw new Error("Circular reference in dotted key expansion.");
+  }
+  seen.add(value);
+  try {
+    const copy = createSafeRecord(owned);
+    for (const [key, entry] of Object.entries(value)) {
+      assertSafeKey(key);
+      copy[key] = sanitizeNestedValue(entry, owned, seen, depth + 1);
+    }
+    return copy;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function assignDottedPath(
   root: Record<string, unknown>,
   parts: readonly string[],
   entry: unknown,
+  owned: WeakSet<object>,
+  seen: Set<object>,
 ): void {
+  if (parts.length > DEFAULT_MAX_JSON_DEPTH) {
+    throw new Error(
+      `Dotted key depth exceeds maximum of ${String(DEFAULT_MAX_JSON_DEPTH)}.`,
+    );
+  }
   let target = root;
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index];
     assertSafeKey(part);
     if (index === parts.length - 1) {
-      target[part] = entry;
+      target[part] = sanitizeNestedValue(entry, owned, seen, index + 1);
       return;
     }
     const existing = Object.hasOwn(target, part) ? target[part] : undefined;
     let child: Record<string, unknown>;
-    if (isPlainRecord(existing)) {
-      child = cloneToSafeRecord(existing);
+    if (isPlainRecord(existing) && owned.has(existing)) {
+      child = existing;
+    } else if (isPlainRecord(existing)) {
+      const sanitized = sanitizeNestedValue(existing, owned, seen, index + 1);
+      child = isPlainRecord(sanitized) ? sanitized : createSafeRecord(owned);
     } else {
-      child = createSafeRecord();
+      child = createSafeRecord(owned);
     }
     target[part] = child;
     target = child;
@@ -234,11 +290,14 @@ function assignDottedPath(
 
 /**
  * Expands dotted keys (for example "agent.name") into nested null-prototype
- * records while rejecting reserved prototype-pollution keys (__proto__,
- * constructor, prototype) and avoiding mutation of the input object.
+ * records while recursively sanitizing nested objects/arrays, rejecting reserved
+ * prototype-pollution keys (__proto__, constructor, prototype), enforcing a
+ * depth limit, and never mutating the caller's input object.
  */
 export function expandDottedKeysSafe(value: unknown): Record<string, unknown> {
-  const expanded = createSafeRecord();
+  const owned = new WeakSet();
+  const seen = new Set<object>();
+  const expanded = createSafeRecord(owned);
   if (!isPlainRecord(value)) {
     return expanded;
   }
@@ -247,7 +306,7 @@ export function expandDottedKeysSafe(value: unknown): Record<string, unknown> {
   for (const [key, entry] of entries) {
     if (!key.includes(".")) {
       assertSafeKey(key);
-      expanded[key] = entry;
+      expanded[key] = sanitizeNestedValue(entry, owned, seen, 1);
     }
   }
 
@@ -259,7 +318,7 @@ export function expandDottedKeysSafe(value: unknown): Record<string, unknown> {
     if (parts.some((part) => part.length === 0)) {
       continue;
     }
-    assignDottedPath(expanded, parts, entry);
+    assignDottedPath(expanded, parts, entry, owned, seen);
   }
 
   return expanded;

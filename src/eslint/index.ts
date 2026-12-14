@@ -44,6 +44,17 @@ const DEFAULT_TEST_FILES = [
   "**/{test,tests,__tests__}/**/*.{ts,mts,cts}",
 ];
 
+const FORBIDDEN_BROAD_IGNORES = new Set([
+  "*",
+  "**",
+  "**/*",
+  "**/*.ts",
+  "src",
+  "src/**",
+  "src/**/*",
+  "src/**/*.ts",
+]);
+
 const CORRECTNESS_RULES: Linter.RulesRecord = {
   eqeqeq: ["error", "always", { null: "ignore" }],
   "no-var": "error",
@@ -63,6 +74,14 @@ const CORRECTNESS_RULES: Linter.RulesRecord = {
   radix: "error",
   "require-yield": "error",
   "no-unused-vars": "off",
+  "@typescript-eslint/ban-ts-comment": [
+    "error",
+    {
+      "ts-expect-error": true,
+      "ts-ignore": true,
+      "ts-nocheck": true,
+    },
+  ],
   "@typescript-eslint/no-explicit-any": [
     "error",
     {
@@ -177,28 +196,74 @@ export type CreatePluginEslintConfigOptions = {
   testFiles?: string[];
   /** Additional ignore globs appended to the standard ignore list. */
   ignores?: string[];
-  /** Extra ESLint rules merged onto the TypeScript config block. */
+  /** Extra ESLint rules merged onto the TypeScript config block (must all be "error" / 2). */
   extraRules?: Linter.RulesRecord;
 };
+
+function isRelaxedRuleEntry(entry: Linter.RuleEntry | undefined): boolean {
+  if (entry === undefined) {
+    return false;
+  }
+  let severity: unknown = entry;
+  if (Array.isArray(entry)) {
+    severity = entry.at(0);
+  }
+  return (
+    severity === "off" ||
+    severity === "warn" ||
+    severity === 0 ||
+    severity === 1
+  );
+}
+
+function assertStrictOptions(options: CreatePluginEslintConfigOptions): void {
+  if (options.ignores !== undefined) {
+    for (const pattern of options.ignores) {
+      const normalized = pattern.trim().replace(/^\.\//, "");
+      if (FORBIDDEN_BROAD_IGNORES.has(normalized)) {
+        throw new Error(
+          `Broad ignore pattern "${pattern}" is not allowed in createPluginEslintConfig.`,
+        );
+      }
+    }
+  }
+  if (options.extraRules !== undefined) {
+    for (const [ruleName, entry] of Object.entries(options.extraRules)) {
+      if (isRelaxedRuleEntry(entry)) {
+        throw new Error(
+          `Relaxing ESLint rule "${ruleName}" in extraRules is not allowed; all rules must remain errors.`,
+        );
+      }
+    }
+  }
+}
 
 /**
  * Builds the shared BitSentry plugin flat ESLint configuration: strict
  * type-checked TypeScript rules, sonarjs complexity guardrails, unicorn rules,
- * Vitest rules, and BitSentry custom rules with reportUnusedDisableDirectives.
+ * Vitest rules, and BitSentry custom rules with noInlineConfig and
+ * reportUnusedDisableDirectives enabled.
  */
 export function createPluginEslintConfig(
   options: CreatePluginEslintConfigOptions,
 ): Linter.Config[] {
+  assertStrictOptions(options);
   const files = options.files ?? DEFAULT_FILES;
   const testFiles = options.testFiles ?? DEFAULT_TEST_FILES;
+  const typedFiles = [...new Set([...files, ...testFiles])];
   const ignores = [...DEFAULT_IGNORES, ...(options.ignores ?? [])];
 
   return defineConfig(
     { ignores },
-    { linterOptions: { reportUnusedDisableDirectives: "error" } },
+    {
+      linterOptions: {
+        noInlineConfig: true,
+        reportUnusedDisableDirectives: "error",
+      },
+    },
     {
       extends: [js.configs.recommended, ...tseslint.configs.strictTypeChecked],
-      files,
+      files: typedFiles,
       languageOptions: {
         ecmaVersion: 2022,
         sourceType: "module",

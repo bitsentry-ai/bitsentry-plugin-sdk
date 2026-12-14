@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertPluginManifestSafety,
+  assertSupportedPluginContractVersion,
   buildPluginInputSchema,
   CURRENT_PLUGIN_CONTRACT_VERSION,
   type DesktopPluginCodeActionHandler,
@@ -212,6 +213,59 @@ describe("@bitsentry/plugin-sdk contracts", () => {
         { forbiddenKeys: new Set(["token"]) },
       ),
     ).toBe(false);
+
+    const nullProtoParent = { toJSON: () => ({ evil: 1 }) };
+    Object.setPrototypeOf(nullProtoParent, null);
+    const forgedNullProto: unknown = Object.create(nullProtoParent);
+    expect(isJsonSerializableValue(forgedNullProto)).toBe(false);
+
+    expect(validateJsonValue({ a: 1 }, { maxDepth: Number.NaN }).ok).toBe(
+      false,
+    );
+
+    let dag: unknown = { leaf: 1 };
+    for (let level = 0; level < 30; level += 1) {
+      dag = [dag, dag];
+    }
+    expect(isJsonSerializableValue(dag)).toBe(true);
+  });
+
+  it("checks supported contractVersion and clones mutable input schema defaults per parse", () => {
+    const futureDescriptor = desktopPluginDescriptorSchema.parse({
+      id: "future",
+      name: "Future",
+      version: "1.0.0",
+      description: "Future plugin.",
+      metadata: { contractVersion: CURRENT_PLUGIN_CONTRACT_VERSION + 1 },
+      auth: { fields: [] },
+      actions: [],
+    });
+    expect(() => {
+      assertSupportedPluginContractVersion(futureDescriptor);
+    }).toThrow("Update BitSentry Desktop");
+
+    const schema = buildPluginInputSchema([
+      desktopPluginFieldDefinitionSchema.parse({
+        key: "cfg",
+        label: "Config",
+        type: "json",
+        defaultValue: { items: [] },
+      }),
+    ]);
+    const first = schema.parse({});
+    const cfg = first.cfg;
+    if (
+      typeof cfg === "object" &&
+      cfg !== null &&
+      "items" in cfg &&
+      Array.isArray(cfg.items)
+    ) {
+      cfg.items.push("mutated");
+    }
+    expect(schema.parse({})).toEqual({ cfg: { items: [] } });
+    expect(() => schema.parse({ constructor: { x: 1 } })).toThrow(
+      "is not allowed in plugin input.",
+    );
   });
 
   it("builds input schemas matching host loose and strict semantics", () => {
@@ -319,6 +373,34 @@ describe("@bitsentry/plugin-sdk contracts", () => {
           riskLevel: "write",
           fields: [],
         },
+        {
+          id: "bulkDelete",
+          title: "Bulk delete",
+          description: "Delete many records at once.",
+          riskLevel: "read",
+          fields: [],
+        },
+        {
+          id: "getOrCreate",
+          title: "Get or create",
+          description: "Look up or create a record.",
+          riskLevel: "read",
+          fields: [],
+        },
+        {
+          id: "documents.delete",
+          title: "Delete document",
+          description: "Delete a document by identifier.",
+          riskLevel: "read",
+          fields: [],
+        },
+        {
+          id: "reboot_host",
+          title: "Reboot host",
+          description: "Reboot.",
+          riskLevel: "read",
+          fields: [],
+        },
       ],
     });
 
@@ -328,6 +410,15 @@ describe("@bitsentry/plugin-sdk contracts", () => {
     expect(codes).toContain("duplicate_field_key");
     expect(codes).toContain("mutating_action_marked_read");
     expect(codes).toContain("missing_write_description");
+    const flaggedReadIds = result.issues
+      .filter((issue) => issue.code === "mutating_action_marked_read")
+      .map((issue) => issue.path);
+    expect(flaggedReadIds.some((p) => p.includes("bulkDelete"))).toBe(true);
+    expect(flaggedReadIds.some((p) => p.includes("getOrCreate"))).toBe(true);
+    expect(flaggedReadIds.some((p) => p.includes("documents.delete"))).toBe(
+      true,
+    );
+    expect(flaggedReadIds.some((p) => p.includes("reboot_host"))).toBe(true);
     expect(() => {
       assertPluginManifestSafety(unsafeDescriptor);
     }).toThrow("Plugin manifest safety check failed");

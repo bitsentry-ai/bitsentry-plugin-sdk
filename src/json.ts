@@ -19,9 +19,13 @@ export type JsonValidationOptions = {
 /** Result of validating whether a value is safely JSON-serializable. */
 export type JsonValidationResult = { ok: true } | { ok: false; reason: string };
 
+type NodeCheckResult =
+  { ok: true; height: number } | { ok: false; reason: string };
+
 /**
  * Checks whether a value is a plain object whose prototype is either null or
- * the root Object prototype of its realm (safe across worker/VM realms).
+ * the root Object.prototype of its realm (safe across worker/VM realms while
+ * rejecting Object.create(Object.create(null)) with inherited properties).
  */
 export function isPlainObject(
   value: unknown,
@@ -30,59 +34,87 @@ export function isPlainObject(
     return false;
   }
   const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === null || prototype === Object.prototype) {
+    return true;
+  }
   return (
-    prototype === null ||
-    (typeof prototype === "object" && Object.getPrototypeOf(prototype) === null)
+    typeof prototype === "object" &&
+    Object.getPrototypeOf(prototype) === null &&
+    Object.hasOwn(prototype, "hasOwnProperty") &&
+    Object.hasOwn(prototype, "toString")
   );
 }
 
-function validateArray(
-  items: readonly unknown[],
-  seen: Set<object>,
-  forbiddenKeys: ReadonlySet<string> | undefined,
-  maxDepth: number,
+type ValidationState = {
+  seen: Set<object>;
+  validatedHeights: Map<object, number>;
+  forbiddenKeys: ReadonlySet<string> | undefined;
+  maxDepth: number;
+};
+
+function checkMemoizedNode(
+  node: object,
+  state: ValidationState,
   depth: number,
-): JsonValidationResult {
-  if (seen.has(items)) {
+): NodeCheckResult | undefined {
+  if (state.seen.has(node)) {
     return {
       ok: false,
       reason: "Circular reference is not JSON-serializable.",
     };
   }
-  seen.add(items);
+  const knownHeight = state.validatedHeights.get(node);
+  if (knownHeight === undefined) {
+    return undefined;
+  }
+  if (depth + knownHeight > state.maxDepth) {
+    return {
+      ok: false,
+      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
+    };
+  }
+  return { ok: true, height: knownHeight };
+}
+
+function validateArray(
+  items: readonly unknown[],
+  state: ValidationState,
+  depth: number,
+): NodeCheckResult {
+  const cached = checkMemoizedNode(items, state, depth);
+  if (cached !== undefined) {
+    return cached;
+  }
+  state.seen.add(items);
+  let maxChildHeight = 0;
   try {
     for (const item of items) {
-      const result = validateJsonNode(
-        item,
-        seen,
-        forbiddenKeys,
-        maxDepth,
-        depth + 1,
-      );
+      const result = validateJsonNode(item, state, depth + 1);
       if (!result.ok) {
         return result;
       }
+      if (result.height + 1 > maxChildHeight) {
+        maxChildHeight = result.height + 1;
+      }
     }
-    return { ok: true };
+    state.validatedHeights.set(items, maxChildHeight);
+    return { ok: true, height: maxChildHeight };
   } finally {
-    seen.delete(items);
+    state.seen.delete(items);
   }
 }
 
 function validateRecord(
   record: Record<string, unknown>,
-  seen: Set<object>,
-  forbiddenKeys: ReadonlySet<string> | undefined,
-  maxDepth: number,
+  state: ValidationState,
   depth: number,
-): JsonValidationResult {
-  if (seen.has(record)) {
-    return {
-      ok: false,
-      reason: "Circular reference is not JSON-serializable.",
-    };
+): NodeCheckResult {
+  const cached = checkMemoizedNode(record, state, depth);
+  if (cached !== undefined) {
+    return cached;
   }
-  seen.add(record);
+  state.seen.add(record);
+  let maxChildHeight = 0;
   try {
     for (const [key, item] of Object.entries(record)) {
       if (RESERVED_OBJECT_KEYS.has(key)) {
@@ -91,40 +123,36 @@ function validateRecord(
           reason: `Reserved object key "${key}" is not allowed.`,
         };
       }
-      if (forbiddenKeys?.has(key) === true) {
+      if (state.forbiddenKeys?.has(key) === true) {
         return {
           ok: false,
           reason: `Forbidden object key "${key}" is not allowed.`,
         };
       }
-      const result = validateJsonNode(
-        item,
-        seen,
-        forbiddenKeys,
-        maxDepth,
-        depth + 1,
-      );
+      const result = validateJsonNode(item, state, depth + 1);
       if (!result.ok) {
         return result;
       }
+      if (result.height + 1 > maxChildHeight) {
+        maxChildHeight = result.height + 1;
+      }
     }
-    return { ok: true };
+    state.validatedHeights.set(record, maxChildHeight);
+    return { ok: true, height: maxChildHeight };
   } finally {
-    seen.delete(record);
+    state.seen.delete(record);
   }
 }
 
 function validateJsonNode(
   value: unknown,
-  seen: Set<object>,
-  forbiddenKeys: ReadonlySet<string> | undefined,
-  maxDepth: number,
+  state: ValidationState,
   depth: number,
-): JsonValidationResult {
-  if (depth > maxDepth) {
+): NodeCheckResult {
+  if (depth > state.maxDepth) {
     return {
       ok: false,
-      reason: `Value exceeds maximum JSON nesting depth of ${String(maxDepth)}.`,
+      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
     };
   }
   if (
@@ -132,11 +160,11 @@ function validateJsonNode(
     typeof value === "string" ||
     typeof value === "boolean"
   ) {
-    return { ok: true };
+    return { ok: true, height: 0 };
   }
   if (typeof value === "number") {
     if (Number.isFinite(value)) {
-      return { ok: true };
+      return { ok: true, height: 0 };
     }
     return {
       ok: false,
@@ -144,7 +172,7 @@ function validateJsonNode(
     };
   }
   if (Array.isArray(value)) {
-    return validateArray(value, seen, forbiddenKeys, maxDepth, depth);
+    return validateArray(value, state, depth);
   }
   if (!isPlainObject(value)) {
     return {
@@ -152,25 +180,36 @@ function validateJsonNode(
       reason: "Only plain objects, arrays, and JSON primitives are allowed.",
     };
   }
-  return validateRecord(value, seen, forbiddenKeys, maxDepth, depth);
+  return validateRecord(value, state, depth);
 }
 
 /**
  * Validates that a value is safely JSON-serializable: finite primitives, arrays,
- * and plain objects with no cycles, bounded depth, and no reserved prototype keys.
+ * and plain objects with no cycles, bounded depth, O(N) DAG memoization, and no
+ * reserved prototype keys.
  */
 export function validateJsonValue(
   value: unknown,
   options?: JsonValidationOptions,
 ): JsonValidationResult {
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_JSON_DEPTH;
-  return validateJsonNode(
-    value,
-    new Set<object>(),
-    options?.forbiddenKeys,
+  if (!Number.isInteger(maxDepth) || maxDepth < 0) {
+    return {
+      ok: false,
+      reason: "maxDepth must be a non-negative integer.",
+    };
+  }
+  const state: ValidationState = {
+    seen: new Set<object>(),
+    validatedHeights: new Map<object, number>(),
+    forbiddenKeys: options?.forbiddenKeys,
     maxDepth,
-    0,
-  );
+  };
+  const result = validateJsonNode(value, state, 0);
+  if (!result.ok) {
+    return result;
+  }
+  return { ok: true };
 }
 
 /**

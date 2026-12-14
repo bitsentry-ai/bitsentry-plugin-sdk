@@ -6,13 +6,14 @@ import ts from "typescript";
 const ESLINT_DIRECTIVE_PATTERN =
   /^(?:eslint(?:-disable|-enable|-env)?\b|eslint\s|globals?\s|exported\s)/;
 const SUPPRESSION_FLAG_PATTERN =
-  /--suppress-all|--suppress-rule|--prune-suppressions|--suppressions-location|--pass-on-unpruned-suppressions/;
+  /--suppress-all|--suppress-rule|--prune-suppressions|--suppressions-location|--pass-on-unpruned-suppressions|\beslint\b[^\n]*(?:--rule\b|--no-config-lookup\b|--no-inline-config\b|--ignore-pattern\b|--config\b|\s-c\s)/;
 const SOURCE_EXTENSIONS = new Set([
   ".ts",
   ".tsx",
   ".mts",
   ".cts",
   ".js",
+  ".jsx",
   ".mjs",
   ".cjs",
 ]);
@@ -132,6 +133,9 @@ function scriptKindForFile(filePath: string): ts.ScriptKind {
   if (filePath.endsWith(".tsx")) {
     return ts.ScriptKind.TSX;
   }
+  if (filePath.endsWith(".jsx")) {
+    return ts.ScriptKind.JSX;
+  }
   if (
     filePath.endsWith(".js") ||
     filePath.endsWith(".mjs") ||
@@ -164,27 +168,149 @@ function findInlineDirectives(rootDir: string, relativeFile: string): string[] {
   return found;
 }
 
-function isRelaxedSeverityExpression(expr: ts.Expression): boolean {
-  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
-    return expr.text === "off" || expr.text === "warn";
+function resolveExpression(
+  expr: ts.Expression,
+  constBindings: ReadonlyMap<string, ts.Expression>,
+): ts.Expression {
+  if (ts.isIdentifier(expr)) {
+    return constBindings.get(expr.text) ?? expr;
   }
-  if (ts.isNumericLiteral(expr)) {
-    return expr.text === "0" || expr.text === "1";
+  return expr;
+}
+
+function isRelaxedSeverityExpression(
+  expr: ts.Expression,
+  constBindings: ReadonlyMap<string, ts.Expression>,
+): boolean {
+  const resolved = resolveExpression(expr, constBindings);
+  if (
+    ts.isStringLiteral(resolved) ||
+    ts.isNoSubstitutionTemplateLiteral(resolved)
+  ) {
+    return resolved.text === "off" || resolved.text === "warn";
   }
-  if (ts.isArrayLiteralExpression(expr) && expr.elements.length > 0) {
-    const first = expr.elements.at(0);
+  if (ts.isNumericLiteral(resolved)) {
+    return resolved.text === "0" || resolved.text === "1";
+  }
+  if (ts.isArrayLiteralExpression(resolved) && resolved.elements.length > 0) {
+    const first = resolved.elements.at(0);
     if (first !== undefined && !ts.isSpreadElement(first)) {
-      return isRelaxedSeverityExpression(first);
+      return isRelaxedSeverityExpression(first, constBindings);
     }
   }
   return false;
 }
 
 function propertyKeyText(name: ts.PropertyName): string | undefined {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
+  if (
+    ts.isIdentifier(name) ||
+    ts.isStringLiteral(name) ||
+    ts.isNoSubstitutionTemplateLiteral(name)
+  ) {
     return name.text;
   }
+  if (ts.isComputedPropertyName(name)) {
+    const { expression } = name;
+    if (
+      ts.isStringLiteral(expression) ||
+      ts.isNoSubstitutionTemplateLiteral(expression)
+    ) {
+      return expression.text;
+    }
+  }
   return undefined;
+}
+
+function collectConstBindings(
+  sourceFile: ts.SourceFile,
+): Map<string, ts.Expression> {
+  const bindings = new Map<string, ts.Expression>();
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer !== undefined
+    ) {
+      bindings.set(node.name.text, node.initializer);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return bindings;
+}
+
+function inspectRulesObject(
+  obj: ts.ObjectLiteralExpression,
+  sourceFile: ts.SourceFile,
+  relativeFile: string,
+  constBindings: ReadonlyMap<string, ts.Expression>,
+  found: string[],
+): void {
+  for (const property of obj.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      const target = resolveExpression(property.expression, constBindings);
+      if (ts.isObjectLiteralExpression(target)) {
+        inspectRulesObject(
+          target,
+          sourceFile,
+          relativeFile,
+          constBindings,
+          found,
+        );
+      }
+      continue;
+    }
+    if (!ts.isPropertyAssignment(property)) {
+      continue;
+    }
+    const ruleName = propertyKeyText(property.name);
+    if (
+      ruleName !== undefined &&
+      isRelaxedSeverityExpression(property.initializer, constBindings)
+    ) {
+      const line =
+        sourceFile.getLineAndCharacterOfPosition(property.getStart(sourceFile))
+          .line + 1;
+      found.push(
+        `${relativeFile}:${String(line)}  Relaxed ESLint rule override "${ruleName}" is not allowed.`,
+      );
+    }
+  }
+}
+
+function inspectLinterOptionsObject(
+  obj: ts.ObjectLiteralExpression,
+  sourceFile: ts.SourceFile,
+  relativeFile: string,
+  constBindings: ReadonlyMap<string, ts.Expression>,
+  found: string[],
+): void {
+  for (const property of obj.properties) {
+    if (!ts.isPropertyAssignment(property)) {
+      continue;
+    }
+    const key = propertyKeyText(property.name);
+    const value = resolveExpression(property.initializer, constBindings);
+    if (
+      key === "reportUnusedDisableDirectives" &&
+      isRelaxedSeverityExpression(value, constBindings)
+    ) {
+      const line =
+        sourceFile.getLineAndCharacterOfPosition(property.getStart(sourceFile))
+          .line + 1;
+      found.push(
+        `${relativeFile}:${String(line)}  Relaxing reportUnusedDisableDirectives is not allowed.`,
+      );
+    }
+    if (key === "noInlineConfig" && value.kind === ts.SyntaxKind.FalseKeyword) {
+      const line =
+        sourceFile.getLineAndCharacterOfPosition(property.getStart(sourceFile))
+          .line + 1;
+      found.push(
+        `${relativeFile}:${String(line)}  Disabling linterOptions.noInlineConfig is not allowed.`,
+      );
+    }
+  }
 }
 
 function findRelaxedRuleOverrides(
@@ -199,37 +325,43 @@ function findRelaxedRuleOverrides(
     true,
     scriptKindForFile(relativeFile),
   );
+  const constBindings = collectConstBindings(sourceFile);
   const found: string[] = [];
 
-  const inspectRulesObject = (obj: ts.ObjectLiteralExpression): void => {
-    for (const property of obj.properties) {
-      if (!ts.isPropertyAssignment(property)) {
-        continue;
-      }
-      const ruleName = propertyKeyText(property.name);
-      if (
-        ruleName !== undefined &&
-        isRelaxedSeverityExpression(property.initializer)
-      ) {
-        const line =
-          sourceFile.getLineAndCharacterOfPosition(
-            property.getStart(sourceFile),
-          ).line + 1;
-        found.push(
-          `${relativeFile}:${String(line)}  Relaxed ESLint rule override "${ruleName}" is not allowed.`,
-        );
-      }
+  const checkConfigProperty = (
+    key: string | undefined,
+    value: ts.Expression,
+  ): void => {
+    const resolved = resolveExpression(value, constBindings);
+    if (!ts.isObjectLiteralExpression(resolved)) {
+      return;
+    }
+    if (key === "rules" || key === "extraRules") {
+      inspectRulesObject(
+        resolved,
+        sourceFile,
+        relativeFile,
+        constBindings,
+        found,
+      );
+    } else if (key === "linterOptions") {
+      inspectLinterOptionsObject(
+        resolved,
+        sourceFile,
+        relativeFile,
+        constBindings,
+        found,
+      );
     }
   };
 
   const visit = (node: ts.Node): void => {
     if (ts.isPropertyAssignment(node)) {
-      const key = propertyKeyText(node.name);
-      if (
-        (key === "rules" || key === "extraRules") &&
-        ts.isObjectLiteralExpression(node.initializer)
-      ) {
-        inspectRulesObject(node.initializer);
+      checkConfigProperty(propertyKeyText(node.name), node.initializer);
+    } else if (ts.isShorthandPropertyAssignment(node)) {
+      const bound = constBindings.get(node.name.text);
+      if (bound !== undefined) {
+        checkConfigProperty(node.name.text, bound);
       }
     }
     ts.forEachChild(node, visit);
@@ -241,7 +373,7 @@ function findRelaxedRuleOverrides(
 
 function isFlagCheckFile(normalizedPath: string): boolean {
   const base = path.basename(normalizedPath);
-  if (base === "package.json" || normalizedPath === "lefthook.yml") {
+  if (base === "package.json" || base === "lefthook.yml") {
     return true;
   }
   return (
@@ -279,7 +411,7 @@ export function checkLintEscapes(rootDir: string): LintEscapeCheckResult {
       }
     }
 
-    if (ESLINT_CONFIG_NAMES.has(normalized)) {
+    if (ESLINT_CONFIG_NAMES.has(base)) {
       problems.push(...findRelaxedRuleOverrides(rootDir, relativeFile));
     }
 
