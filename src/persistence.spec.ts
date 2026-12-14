@@ -2,15 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   assertPluginPersistenceContract,
   connectionAvailabilitySchema,
-  hasPluginCredentials,
   desktopCodePluginSchema,
   desktopPluginDescriptorSchema,
+  desktopPluginExecutionRequestSchema,
+  hasPluginCredentials,
+  pluginSuccess,
+  toPluginDescriptor,
+  upgradePluginConnectionConfig,
   validatePluginConnectionConfig,
   validatePluginConnectionShape,
-  desktopPluginExecutionRequestSchema,
   validatePluginResourceState,
-  upgradePluginConnectionConfig,
-} from "./index";
+} from "./index.js";
 
 function example() {
   return desktopCodePluginSchema.parse({
@@ -30,7 +32,7 @@ function example() {
         description: "Read",
         riskLevel: "read",
         fields: [],
-        execute: () => ({ ok: true }),
+        execute: () => pluginSuccess("Read complete."),
       },
     ],
     metadata: {
@@ -55,7 +57,7 @@ function example() {
 describe("plugin-owned persistence contract", () => {
   it("keeps configuration separate from credentials across the execution transport", () => {
     const plugin = example();
-    const descriptor = desktopPluginDescriptorSchema.parse(plugin);
+    const descriptor = toPluginDescriptor(plugin);
     const config = validatePluginConnectionShape(descriptor, 1, {
       baseUrl: "https://example.test",
     });
@@ -84,7 +86,7 @@ describe("plugin-owned persistence contract", () => {
     expect(() => {
       assertPluginPersistenceContract(plugin);
     }).not.toThrow();
-    const descriptor = desktopPluginDescriptorSchema.parse(plugin);
+    const descriptor = toPluginDescriptor(plugin);
     const roundTrip = desktopPluginDescriptorSchema.parse(
       JSON.parse(JSON.stringify(descriptor)),
     );
@@ -106,10 +108,11 @@ describe("plugin-owned persistence contract", () => {
         mapping: { nested: [{ apiKey: "secret" }] },
       },
       { baseUrl: "" },
-    ])
+    ]) {
       expect(() => validatePluginConnectionConfig(plugin, 1, config)).toThrow(
         "invalid_configuration",
       );
+    }
   });
 
   it("does not execute missing or incompatible plugins", () => {
@@ -143,8 +146,9 @@ describe("plugin-owned persistence contract", () => {
 
   it("revalidates plugin output and keeps exception values out of errors", () => {
     const plugin = example();
-    if (plugin.persistence === undefined)
+    if (plugin.persistence === undefined) {
       throw new Error("Missing fixture handlers");
+    }
     plugin.persistence.validateConfig = () => ({
       baseUrl: "https://example.test",
       apiKey: "secret",
@@ -168,8 +172,9 @@ describe("plugin-owned persistence contract", () => {
     expect(() => {
       assertPluginPersistenceContract(plugin);
     }).toThrow("invalid_configuration");
-    if (plugin.metadata === undefined)
+    if (plugin.metadata === undefined) {
       throw new Error("Missing fixture metadata");
+    }
     delete plugin.metadata.persistence;
     expect(() => {
       assertPluginPersistenceContract(plugin);
@@ -191,8 +196,9 @@ describe("persistence boundary snapshots and explicit upgrades", () => {
     expect(() => validatePluginConnectionConfig(plugin, 1, hostile)).toThrow(
       "invalid_configuration",
     );
-    if (plugin.persistence === undefined)
+    if (plugin.persistence === undefined) {
       throw new Error("Missing fixture handlers");
+    }
     let mapping: Record<string, unknown> = {};
     plugin.persistence.validateConfig = () => ({
       baseUrl: "https://example.test",
@@ -213,8 +219,9 @@ describe("persistence boundary snapshots and explicit upgrades", () => {
   it("upgrades only explicitly and prevents changing a connection target", () => {
     const plugin = example();
     const contract = plugin.metadata?.persistence;
-    if (contract === undefined || plugin.persistence === undefined)
+    if (contract === undefined || plugin.persistence === undefined) {
       throw new Error("Missing fixture contract");
+    }
     contract.configVersion = 2;
     plugin.persistence.upgradeConfig = ({ config }) => ({ version: 2, config });
     const config = { baseUrl: "https://example.test" };
@@ -233,39 +240,39 @@ describe("persistence boundary snapshots and explicit upgrades", () => {
       ),
     ).toThrow("invalid_configuration");
   });
-});
 
-it("requires one complete plugin-declared credential set", () => {
-  const plugin = desktopPluginDescriptorSchema.parse({
-    ...example(),
-    auth: {
-      fields: [
-        { key: "token", label: "Token", type: "string" },
-        { key: "user", label: "User", type: "string" },
-        { key: "password", label: "Password", type: "string" },
-      ],
-      requiredSets: [["token"], ["user", "password"]],
-    },
+  it("requires one complete plugin-declared credential set", () => {
+    const plugin = desktopPluginDescriptorSchema.parse({
+      ...toPluginDescriptor(example()),
+      auth: {
+        fields: [
+          { key: "token", label: "Token", type: "string" },
+          { key: "user", label: "User", type: "string" },
+          { key: "password", label: "Password", type: "string" },
+        ],
+        requiredSets: [["token"], ["user", "password"]],
+      },
+    });
+    expect(hasPluginCredentials(plugin, {})).toBe(false);
+    expect(hasPluginCredentials(plugin, { user: "engineer" })).toBe(false);
+    expect(hasPluginCredentials(plugin, { token: "private" })).toBe(true);
+    expect(
+      hasPluginCredentials(plugin, { user: "engineer", password: "private" }),
+    ).toBe(true);
   });
-  expect(hasPluginCredentials(plugin, {})).toBe(false);
-  expect(hasPluginCredentials(plugin, { user: "engineer" })).toBe(false);
-  expect(hasPluginCredentials(plugin, { token: "private" })).toBe(true);
-  expect(
-    hasPluginCredentials(plugin, { user: "engineer", password: "private" }),
-  ).toBe(true);
-});
 
-it("does not count inherited object properties as saved credentials", () => {
-  const plugin = desktopPluginDescriptorSchema.parse({
-    ...example(),
-    auth: {
-      fields: [
-        { key: "constructor", label: "Constructor", type: "string" },
-        { key: "toString", label: "To string", type: "string" },
-      ],
-      requiredSets: [["constructor"], ["toString"]],
-    },
+  it("does not count inherited object properties as saved credentials", () => {
+    const plugin = desktopPluginDescriptorSchema.parse({
+      ...toPluginDescriptor(example()),
+      auth: {
+        fields: [
+          { key: "constructor", label: "Constructor", type: "string" },
+          { key: "toString", label: "To string", type: "string" },
+        ],
+        requiredSets: [["constructor"], ["toString"]],
+      },
+    });
+    expect(hasPluginCredentials(plugin, {})).toBe(false);
+    expect(hasPluginCredentials(plugin, { constructor: "private" })).toBe(true);
   });
-  expect(hasPluginCredentials(plugin, {})).toBe(false);
-  expect(hasPluginCredentials(plugin, { constructor: "private" })).toBe(true);
 });

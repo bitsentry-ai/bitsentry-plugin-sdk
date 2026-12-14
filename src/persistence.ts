@@ -4,14 +4,18 @@ import type {
   DesktopPluginDescriptor,
   DesktopPluginFieldDefinition,
   DesktopPluginPersistence,
-} from "./index";
+} from "./index.js";
+import { isPlainObject, validateJsonValue } from "./json.js";
 
+/** Availability states for a persisted plugin connection. */
 export const connectionAvailabilitySchema = z.enum([
   "available",
   "plugin_missing",
   "upgrade_required",
   "invalid_configuration",
 ]);
+
+/** Union of availability states for a persisted plugin connection. */
 export type ConnectionAvailability = z.infer<
   typeof connectionAvailabilitySchema
 >;
@@ -35,27 +39,38 @@ export function assertPluginPersistenceContract(
   if (
     plugin.metadata?.persistence === undefined &&
     plugin.persistence === undefined
-  )
+  ) {
     return;
+  }
   requirePluginPersistence(plugin);
-  if (plugin.persistence === undefined) invalid();
+  if (plugin.persistence === undefined) {
+    invalid();
+  }
 }
 
+/** Returns a plugin descriptor's validated persistence contract or throws. */
 export function requirePluginPersistence(
   descriptor: DesktopPluginDescriptor,
 ): DesktopPluginPersistence {
   const contract = descriptor.metadata?.persistence;
-  if (contract === undefined)
+  if (contract === undefined) {
     throw new PluginPersistenceError("upgrade_required");
+  }
   const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
-  if (contract.configFields.some((field) => authKeys.has(field.key))) invalid();
+  if (contract.configFields.some((field) => authKeys.has(field.key))) {
+    invalid();
+  }
   const actionIds = descriptor.actions.map((action) => action.id);
-  if (new Set(actionIds).size !== actionIds.length) invalid();
+  if (new Set(actionIds).size !== actionIds.length) {
+    invalid();
+  }
   for (const resource of contract.resources) {
     const action = descriptor.actions.find(
       (candidate) => candidate.id === resource.readActionId,
     );
-    if (action?.riskLevel !== "read") invalid();
+    if (action?.riskLevel !== "read") {
+      invalid();
+    }
   }
   return contract;
 }
@@ -83,42 +98,38 @@ function matchesField(
   }
 }
 
-/**
- * A plain object has no prototype or the root prototype of its realm. Comparing with this module's own
- * `Object.prototype` would refuse a plain object that was created or cloned in another realm (a worker context, a
- * test sandbox), while a class instance still has a prototype that itself has a prototype.
- */
-function isPlainObject(value: unknown): boolean {
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return (
-    prototype === null ||
-    (typeof prototype === "object" && Object.getPrototypeOf(prototype) === null)
-  );
+function assertValidJsonSnapshot(
+  value: unknown,
+  credentialKeys: ReadonlySet<string>,
+): void {
+  const verdict = validateJsonValue(value, { forbiddenKeys: credentialKeys });
+  if (!verdict.ok) {
+    invalid();
+  }
 }
 
-function validateJson(
-  value: unknown,
-  credentialKeys: Set<string>,
-  depth = 0,
+function assertFieldsMatch(
+  contract: DesktopPluginPersistence,
+  record: Record<string, unknown>,
 ): void {
-  // Bounded traversal rejects cycles as well as non-JSON values.
-  if (depth > 32) invalid();
-  if (value === null || typeof value === "string" || typeof value === "boolean")
-    return;
-  if (typeof value === "number" && Number.isFinite(value)) return;
-  if (Array.isArray(value)) {
-    for (const item of value) validateJson(item, credentialKeys, depth + 1);
-    return;
+  const fields = new Map(
+    contract.configFields.map((field) => [field.key, field]),
+  );
+  if (Object.keys(record).some((key) => !fields.has(key))) {
+    invalid();
   }
-  if (typeof value !== "object") invalid();
-  if (!isPlainObject(value)) invalid();
-  for (const [key, item] of Object.entries(value)) {
-    if (
-      credentialKeys.has(key) ||
-      ["__proto__", "constructor", "prototype"].includes(key)
-    )
+  for (const field of contract.configFields) {
+    if (!Object.hasOwn(record, field.key)) {
+      if (field.required) {
+        invalid();
+      }
+    } else if (!matchesField(field, record[field.key])) {
       invalid();
-    validateJson(item, credentialKeys, depth + 1);
+    }
+  }
+  const destination = record[contract.destinationField];
+  if (typeof destination !== "string" || !destination.trim()) {
+    invalid();
   }
 }
 
@@ -129,29 +140,20 @@ export function validatePluginConnectionShape(
   input: unknown,
 ): Record<string, unknown> {
   const contract = requirePluginPersistence(descriptor);
-  if (version !== contract.configVersion)
+  if (version !== contract.configVersion) {
     throw new PluginPersistenceError("upgrade_required");
+  }
   try {
     const value: unknown = structuredClone(input);
-    validateJson(
-      value,
-      new Set(descriptor.auth.fields.map((field) => field.key)),
+    const credentialKeys = new Set(
+      descriptor.auth.fields.map((field) => field.key),
     );
-    if (value === null || typeof value !== "object" || Array.isArray(value))
+    assertValidJsonSnapshot(value, credentialKeys);
+    if (!isPlainObject(value)) {
       invalid();
-    const record = value as Record<string, unknown>;
-    const fields = new Map(
-      contract.configFields.map((field) => [field.key, field]),
-    );
-    if (Object.keys(record).some((key) => !fields.has(key))) invalid();
-    for (const field of contract.configFields) {
-      if (!Object.prototype.hasOwnProperty.call(record, field.key)) {
-        if (field.required) invalid();
-      } else if (!matchesField(field, record[field.key])) invalid();
     }
-    const destination = record[contract.destinationField];
-    if (typeof destination !== "string" || !destination.trim()) invalid();
-    return record;
+    assertFieldsMatch(contract, value);
+    return value;
   } catch {
     return invalid();
   }
@@ -163,9 +165,13 @@ export function validatePluginConnectionConfig(
   version: number,
   input: unknown,
 ): Record<string, unknown> {
-  if (plugin === undefined) throw new PluginPersistenceError("plugin_missing");
+  if (plugin === undefined) {
+    throw new PluginPersistenceError("plugin_missing");
+  }
   const config = validatePluginConnectionShape(plugin, version, input);
-  if (plugin.persistence === undefined) invalid();
+  if (plugin.persistence === undefined) {
+    invalid();
+  }
   try {
     return validatePluginConnectionShape(
       plugin,
@@ -184,20 +190,27 @@ export function validatePluginResourceState(
   version: number,
   state: unknown,
 ): unknown {
-  if (plugin === undefined) throw new PluginPersistenceError("plugin_missing");
+  if (plugin === undefined) {
+    throw new PluginPersistenceError("plugin_missing");
+  }
   const resource = requirePluginPersistence(plugin).resources.find(
     (candidate) => candidate.type === resourceType,
   );
-  if (resource === undefined) invalid();
-  if (resource.stateVersion !== version)
+  if (resource === undefined) {
+    invalid();
+  }
+  if (resource.stateVersion !== version) {
     throw new PluginPersistenceError("upgrade_required");
-  if (plugin.persistence === undefined) invalid();
+  }
+  if (plugin.persistence === undefined) {
+    invalid();
+  }
   try {
     const credentialKeys = new Set(
       plugin.auth.fields.map((field) => field.key),
     );
     const snapshot: unknown = structuredClone(state);
-    validateJson(snapshot, credentialKeys);
+    assertValidJsonSnapshot(snapshot, credentialKeys);
     const result: unknown = structuredClone(
       plugin.persistence.validateResourceState({
         resourceType,
@@ -205,7 +218,7 @@ export function validatePluginResourceState(
         state: snapshot,
       }),
     );
-    validateJson(result, credentialKeys);
+    assertValidJsonSnapshot(result, credentialKeys);
     return result;
   } catch {
     return invalid();
@@ -219,7 +232,9 @@ export function upgradePluginConnectionConfig(
   input: unknown,
   expectedTarget: string,
 ): { version: number; config: Record<string, unknown> } {
-  if (plugin === undefined) throw new PluginPersistenceError("plugin_missing");
+  if (plugin === undefined) {
+    throw new PluginPersistenceError("plugin_missing");
+  }
   const contract = requirePluginPersistence(plugin);
   if (
     !Number.isInteger(version) ||
@@ -231,33 +246,48 @@ export function upgradePluginConnectionConfig(
   }
   try {
     const snapshot: unknown = structuredClone(input);
-    validateJson(
-      snapshot,
-      new Set(plugin.auth.fields.map((field) => field.key)),
+    const credentialKeys = new Set(
+      plugin.auth.fields.map((field) => field.key),
     );
-    if (
-      typeof snapshot !== "object" ||
-      snapshot === null ||
-      Array.isArray(snapshot)
-    )
+    assertValidJsonSnapshot(snapshot, credentialKeys);
+    if (!isPlainObject(snapshot)) {
       invalid();
+    }
     const upgraded = structuredClone(
       plugin.persistence.upgradeConfig({
         version,
-        config: snapshot as Record<string, unknown>,
+        config: snapshot,
       }),
     );
-    if (upgraded.version !== contract.configVersion) invalid();
+    if (upgraded.version !== contract.configVersion) {
+      invalid();
+    }
     const config = validatePluginConnectionConfig(
       plugin,
       upgraded.version,
       upgraded.config,
     );
-    if (config[contract.destinationField] !== expectedTarget) invalid();
+    if (config[contract.destinationField] !== expectedTarget) {
+      invalid();
+    }
     return { version: contract.configVersion, config };
   } catch {
     return invalid();
   }
+}
+
+function hasCredentialValue(
+  values: Record<string, unknown>,
+  key: string,
+): boolean {
+  if (!Object.hasOwn(values, key)) {
+    return false;
+  }
+  const value = values[key];
+  if (typeof value === "string") {
+    return value.trim().length > 0;
+  }
+  return value !== undefined && value !== null;
 }
 
 /** Alternative credential sets are plugin vocabulary, never provider switches. */
@@ -265,13 +295,7 @@ export function hasPluginCredentials(
   descriptor: DesktopPluginDescriptor,
   values: Record<string, unknown>,
 ): boolean {
-  const present = (key: string) => {
-    if (!Object.prototype.hasOwnProperty.call(values, key)) return false;
-    const value = values[key];
-    return typeof value === "string"
-      ? value.trim().length > 0
-      : value !== undefined && value !== null;
-  };
+  const present = (key: string): boolean => hasCredentialValue(values, key);
   return (
     descriptor.auth.fields.every(
       (field) => !field.required || present(field.key),

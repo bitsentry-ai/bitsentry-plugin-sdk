@@ -1,35 +1,84 @@
 {
   "name": "@bitsentry/plugin-sdk",
-  "version": "0.1.2",
-  "description": "SDK contracts and validation schemas for BitSentry desktop plugins.",
+  "version": "0.2.0",
+  "description": "SDK contracts, validation schemas, runtime helpers, and lint guardrails for BitSentry desktop plugins.",
   "license": "Apache-2.0",
   "packageManager": "pnpm@10.32.1",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "main": "./dist/index.js",
   "module": "./dist/esm/index.js",
   "types": "./dist/index.d.ts",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "tsconfig.base.json"
   ],
+  "bin": {
+    "bitsentry-check-lint-escapes": "./dist/bin/check-lint-escapes.js"
+  },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/esm/index.js",
-      "require": "./dist/index.js",
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
       "default": "./dist/index.js"
-    }
+    },
+    "./http": {
+      "import": {
+        "types": "./dist/esm/http.d.ts",
+        "default": "./dist/esm/http.js"
+      },
+      "require": {
+        "types": "./dist/http.d.ts",
+        "default": "./dist/http.js"
+      },
+      "default": "./dist/http.js"
+    },
+    "./parsers": {
+      "import": {
+        "types": "./dist/esm/parsers.d.ts",
+        "default": "./dist/esm/parsers.js"
+      },
+      "require": {
+        "types": "./dist/parsers.d.ts",
+        "default": "./dist/parsers.js"
+      },
+      "default": "./dist/parsers.js"
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/esm/testing.d.ts",
+        "default": "./dist/esm/testing.js"
+      },
+      "require": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "default": "./dist/testing.js"
+    },
+    "./eslint": {
+      "types": "./dist/esm/eslint/index.d.ts",
+      "import": "./dist/esm/eslint/index.js",
+      "default": "./dist/esm/eslint/index.js"
+    },
+    "./tsconfig.base.json": "./tsconfig.base.json"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.esm.json",
+    "build": "rm -rf dist && tsc6 -p tsconfig.build.json && tsc6 -p tsconfig.esm.json && node scripts/finalize-build.mjs",
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
     "lint": "pnpm run lint:ts6",
-    "lint:fix": "node scripts/eslint/verify-ts6-linter.mjs && eslint . --fix",
-    "lint:ts6": "node scripts/eslint/verify-ts6-linter.mjs && eslint .",
+    "lint:fix": "pnpm run build && node dist/bin/check-lint-escapes.js && node scripts/eslint/verify-ts6-linter.mjs && eslint . --fix --max-warnings 0",
+    "lint:ts6": "pnpm run build && node dist/bin/check-lint-escapes.js && node scripts/eslint/verify-ts6-linter.mjs && eslint . --max-warnings 0",
     "test": "vitest run",
+    "smoke": "node scripts/smoke-exports.mjs",
     "knip": "knip"
   },
   "keywords": [
@@ -53,18 +102,54 @@
   "dependencies": {
     "zod": "^4.3.6"
   },
+  "peerDependencies": {
+    "@eslint/js": "^10.0.0",
+    "@vitest/eslint-plugin": "^1.6.0",
+    "eslint": "^10.0.0",
+    "eslint-plugin-sonarjs": "^4.0.0",
+    "eslint-plugin-unicorn": "^68.0.0",
+    "globals": "^17.0.0",
+    "typescript": ">=5.8.0",
+    "typescript-eslint": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@eslint/js": {
+      "optional": true
+    },
+    "@vitest/eslint-plugin": {
+      "optional": true
+    },
+    "eslint": {
+      "optional": true
+    },
+    "eslint-plugin-sonarjs": {
+      "optional": true
+    },
+    "eslint-plugin-unicorn": {
+      "optional": true
+    },
+    "globals": {
+      "optional": true
+    },
+    "typescript": {
+      "optional": true
+    },
+    "typescript-eslint": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@typescript/native": "npm:typescript@^7.0.2",
     "@types/node": "^25.3.0",
+    "@vitest/eslint-plugin": "^1.6.28",
     "eslint": "^10.5.0",
     "eslint-plugin-sonarjs": "^4.2.2",
     "eslint-plugin-unicorn": "^68.0.0",
     "globals": "^17.6.0",
+    "knip": "6.42.1",
     "prettier": "^3.8.3",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "typescript-eslint": "^8.63.0",
-    "vitest": "^4.0.8",
-    "knip": "6.42.1"
+    "vitest": "^4.0.8"
   }
 }

@@ -1,30 +1,45 @@
 # @bitsentry/plugin-sdk
 
-SDK contracts and validation schemas for BitSentry desktop plugins.
+SDK contracts, validation schemas, zero-bloat runtime helpers, and shared lint/TypeScript guardrails for BitSentry desktop plugins.
 
-This package is intentionally small. It defines the stable plugin boundary that
-first-party and third-party plugins compile against, while SuperTerminal owns
-plugin discovery, installation, credential storage, execution, and UI.
+This package keeps runtime dependencies minimal (`zod` only) while defining the stable plugin boundary that first-party and third-party plugins compile against.
 
 ## Installation
 
-Requires Node.js 18 or newer.
+Requires Node.js 22 or newer.
 
 ```sh
 npm install @bitsentry/plugin-sdk
 ```
 
+## Subpath Exports
+
+- `@bitsentry/plugin-sdk`: strict Zod schemas, TypeScript types, `CURRENT_PLUGIN_CONTRACT_VERSION`, `pluginSuccess`, `pluginError`, `toPluginDescriptor`, `buildPluginInputSchema`, `validatePluginManifestSafety`, `assertPluginManifestSafety`, unified JSON validators, and persistence contract helpers.
+- `@bitsentry/plugin-sdk/http`: pure Node 22 Web API HTTP helpers (`deadlineSignal`, `parseAllowedBaseUrls`, `validateBaseUrl`, `readBoundedText`, `parseJsonSafely`, `parseRetryAfterMs`, `formatRedactedHttpError`, `fetchJson`).
+- `@bitsentry/plugin-sdk/parsers`: safe unknown-input parsers (`isPlainRecord`, `readRecord`, `readOptionalRecord`, `readString`, `readOptionalString`, `requireString`, `readStringArray`, `boundedInteger`, `parseIsoDate`, `expandDottedKeysSafe`).
+- `@bitsentry/plugin-sdk/testing`: behavioral test helpers (`createTestOperationContext`, `createTestHostContext`, `createTestActionContext`, `createJsonResponse`, `createTextResponse`, `createStubFetch`).
+- `@bitsentry/plugin-sdk/eslint`: shared flat ESLint config factory (`createPluginEslintConfig`), custom BitSentry rules, and `checkLintEscapes` (all ESLint plugins are optional peer dependencies so runtime plugin bundles stay lean).
+- `@bitsentry/plugin-sdk/tsconfig.base.json`: shared strict Node16/ES2022 TypeScript base configuration.
+- CLI binary `bitsentry-check-lint-escapes`: rejects inline ESLint directives, suppression files, suppression flags, and relaxed rule overrides in `eslint.config.*`.
+
 ## Usage
 
 ```ts
-import type { DesktopCodePlugin } from "@bitsentry/plugin-sdk";
+import {
+  CURRENT_PLUGIN_CONTRACT_VERSION,
+  pluginSuccess,
+  type DesktopCodePlugin,
+} from "@bitsentry/plugin-sdk";
 
 export const plugin: DesktopCodePlugin = {
   id: "example",
   name: "Example",
-  version: "0.1.0",
+  version: "0.2.0",
   description: "Example BitSentry desktop plugin.",
   type: "data_source",
+  metadata: {
+    contractVersion: CURRENT_PLUGIN_CONTRACT_VERSION,
+  },
   auth: {
     fields: [],
   },
@@ -35,13 +50,8 @@ export const plugin: DesktopCodePlugin = {
       description: "Return a test response.",
       riskLevel: "read",
       fields: [],
-      async execute() {
-        return {
-          ok: true,
-          status: 200,
-          summary: "Plugin executed successfully.",
-          data: { pong: true },
-        };
+      execute() {
+        return pluginSuccess("Plugin executed successfully.", { pong: true });
       },
     },
   ],
@@ -50,25 +60,9 @@ export const plugin: DesktopCodePlugin = {
 export default plugin;
 ```
 
-## Contract Surface
-
-The SDK exports TypeScript types and Zod schemas for:
-
-- plugin descriptors
-- auth and setup fields
-- plugin actions
-- execution requests and results
-- data-source setup and auth hooks
-- install-from-artifact requests and results
-
-Plugins should depend on this package instead of importing from SuperTerminal or
-`@bitsentry-ce/core`. That keeps plugin repositories independent from the
-desktop application's internal package graph.
-
 ## Versioning
 
-`0.x` releases may evolve while the plugin system stabilizes. After `1.0.0`,
-breaking contract changes will require a major version bump.
+`0.x` releases may evolve while the plugin system stabilizes. After `1.0.0`, breaking contract changes will require a major version bump.
 
 ## License
 
