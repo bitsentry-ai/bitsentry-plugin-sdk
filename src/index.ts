@@ -1,8 +1,16 @@
 import { z } from "zod";
 import { isJsonSerializableValue, RESERVED_OBJECT_KEYS } from "./json.js";
+import { CURRENT_PLUGIN_CONTRACT_VERSION } from "./runtime.js";
 
-/** Contract schema revision for @bitsentry/plugin-sdk 0.2.x (omitted on descriptors means revision 1). */
-export const CURRENT_PLUGIN_CONTRACT_VERSION = 2;
+export {
+  createDataSourceAuthBuilders,
+  CURRENT_PLUGIN_CONTRACT_VERSION,
+  pluginError,
+  pluginField,
+  pluginSuccess,
+  type DataSourceAuthBuilders,
+  type PluginFieldOptions,
+} from "./runtime.js";
 
 /** Supported field value types for plugin auth, action, and persisted configuration schemas. */
 export const desktopPluginFieldTypeSchema = z.enum([
@@ -422,30 +430,6 @@ export type DesktopPluginCodeActionHandler = (
 ) =>
   | DesktopPluginCodeActionHandlerResult
   | Promise<DesktopPluginCodeActionHandlerResult>;
-
-/** Builds a successful plugin action handler result with ok: true. */
-export function pluginSuccess(
-  summary: string,
-  data?: unknown,
-  status = 200,
-): DesktopPluginCodeActionHandlerResult {
-  if (data === undefined) {
-    return { ok: true, status, summary };
-  }
-  return { ok: true, status, summary, data };
-}
-
-/** Builds a failed plugin action handler result with ok: false. */
-export function pluginError(
-  status: number,
-  summary: string,
-  data?: unknown,
-): DesktopPluginCodeActionHandlerResult {
-  if (data === undefined) {
-    return { ok: false, status, summary };
-  }
-  return { ok: false, status, summary, data };
-}
 
 /** Schema for persisted data-source setup produced by a plugin's resolveSetup hook. */
 export const desktopPluginPersistedDataSourceSetupSchema = z.object({

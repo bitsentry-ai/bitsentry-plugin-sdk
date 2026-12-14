@@ -1,13 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  checkOperationDeadline,
+  collectSecrets,
   deadlineSignal,
+  extractJsonErrorField,
   fetchJson,
+  formatNormalizedBaseUrl,
   formatRedactedHttpError,
   parseAllowedBaseUrls,
   parseJsonSafely,
+  parseLinkHeader,
   parseRetryAfterMs,
   PluginHttpBodyLimitError,
+  PluginHttpError,
   readBoundedText,
+  redactText,
+  resolveAllowedBaseUrl,
+  resolveSameOriginUrl,
+  toAbortError,
   validateBaseUrl,
 } from "./http.js";
 import { createStubFetch, createTestOperationContext } from "./testing.js";
@@ -349,5 +359,222 @@ describe("@bitsentry/plugin-sdk/http", () => {
       status: 200,
       error: "GitHub API returned HTML instead of JSON.",
     });
+  });
+
+  it("redacts secrets, resolves allowlisted base URLs, and extracts JSON error fields", () => {
+    expect(collectSecrets(" tok ", "tok", "", undefined)).toEqual([
+      " tok ",
+      "tok",
+    ]);
+    expect(
+      redactText("auth_pwd=secret123  my-secret", {
+        secrets: ["my-secret"],
+        collapseWhitespace: true,
+        maxChars: 40,
+      }),
+    ).toBe("auth_pwd=[REDACTED] [REDACTED]");
+
+    expect(formatNormalizedBaseUrl(new URL("https://example.com/"))).toBe(
+      "https://example.com",
+    );
+    expect(formatNormalizedBaseUrl(new URL("https://example.com/api"))).toBe(
+      "https://example.com/api",
+    );
+
+    const prev = process.env.TEST_PLUGIN_ALLOWED;
+    process.env.TEST_PLUGIN_ALLOWED = "corp.example.com/api";
+    try {
+      expect(
+        resolveAllowedBaseUrl("https://corp.example.com/api/", {
+          builtinOrigins: ["https://api.example.com"],
+          envVars: ["TEST_PLUGIN_ALLOWED"],
+          allowBareEnvHosts: true,
+          serviceName: "Demo",
+        }),
+      ).toBe("https://corp.example.com/api");
+      expect(() =>
+        resolveAllowedBaseUrl("https://evil.example.com", {
+          builtinOrigins: ["https://api.example.com"],
+          envVars: ["TEST_PLUGIN_ALLOWED"],
+          allowBareEnvHosts: true,
+          serviceName: "Demo",
+        }),
+      ).toThrow("is not in the allowlist");
+      expect(
+        resolveAllowedBaseUrl("https://corp.example.com/api", {
+          builtinOrigins: ["https://api.example.com"],
+          envVars: ["TEST_PLUGIN_ALLOWED"],
+          allowBareEnvHosts: true,
+          preservePath: false,
+          allowedPaths: ["/", "/api"],
+          serviceName: "Demo",
+        }),
+      ).toBe("https://corp.example.com");
+      expect(() =>
+        resolveAllowedBaseUrl("https://evil.example.com", {
+          builtinOrigins: ["https://api.example.com"],
+          envVars: ["TEST_PLUGIN_ALLOWED"],
+          allowBareEnvHosts: true,
+          preservePath: false,
+          serviceName: "Demo",
+        }),
+      ).toThrow("is not in the allowed origins list");
+    } finally {
+      if (prev === undefined) {
+        delete process.env.TEST_PLUGIN_ALLOWED;
+      } else {
+        process.env.TEST_PLUGIN_ALLOWED = prev;
+      }
+    }
+
+    expect(
+      extractJsonErrorField(
+        JSON.stringify({
+          error: "bad_request",
+          error_description: "invalid secret-val",
+        }),
+        { combineOAuthError: true, secrets: ["secret-val"] },
+      ),
+    ).toBe("bad_request: invalid [REDACTED]");
+  });
+
+  it("parses Link headers, enforces same-origin follow-up URLs, and maps fetch failures", () => {
+    const links = parseLinkHeader(
+      '<https://sentry.io/api/0/issues/?cursor=0:100:0>; rel="next"; results="true"; cursor="0:100:0", <https://sentry.io/api/0/issues/>; rel=prev',
+    );
+    expect(links).toHaveLength(2);
+    expect(links[0]).toEqual({
+      url: "https://sentry.io/api/0/issues/?cursor=0:100:0",
+      rels: ["next"],
+      params: { rel: "next", results: "true", cursor: "0:100:0" },
+    });
+
+    expect(
+      resolveSameOriginUrl(
+        "/api/v1/items?page=2",
+        "https://app.example.com/api/v1",
+      ),
+    ).toBe("https://app.example.com/api/v1/items?page=2");
+    expect(() =>
+      resolveSameOriginUrl(
+        "https://evil.example.com/api/v1",
+        "https://app.example.com/api/v1",
+      ),
+    ).toThrow("cross-origin");
+    expect(() =>
+      resolveSameOriginUrl(
+        "https://app.example.com/api/v1/%2e%2e/admin",
+        "https://app.example.com/api/v1",
+      ),
+    ).toThrow("encoded path traversal");
+
+    const controller = new AbortController();
+    controller.abort("user stop");
+    expect(toAbortError(controller.signal).message).toBe("user stop");
+    expect(checkOperationDeadline({ signal: controller.signal })).toEqual({
+      kind: "cancelled",
+      message: "HTTP request was cancelled.",
+    });
+    expect(checkOperationDeadline({ deadlineAt: Date.now() - 5 })).toEqual({
+      kind: "timeout",
+      message: "Operation deadline exceeded.",
+    });
+
+    const err = new PluginHttpError(403, "denied", { attempts: 1 });
+    expect(err.status).toBe(403);
+  });
+
+  it("enforces allowlist credential redaction, fail-closed env parsing, and strict URL guards", () => {
+    expect(
+      redactText(
+        "bad request (auth_pwd=p%40ss%21word) field[auth_pwd=p%40ss%21word] error:auth_token=abc123def",
+        { secrets: ["p@ss!word"] },
+      ),
+    ).toBe(
+      "bad request (auth_pwd=[REDACTED]) field[auth_pwd=[REDACTED]] error:auth_token=[REDACTED]",
+    );
+    expect(redactText("abcdef", { maxChars: -2 })).toBe("abcdef");
+    expect(redactText("abcdef", { maxChars: 0 })).toBe("");
+
+    expect(() =>
+      validateBaseUrl("https://api.example.com/api/..%2fadmin", {
+        preservePath: true,
+        allowedOrigins: ["https://api.example.com/api"],
+      }),
+    ).toThrow("encoded path traversal");
+
+    expect(() =>
+      resolveSameOriginUrl("foo://evil/x", "foo://good", { allowHttp: true }),
+    ).toThrow("must use https:");
+    expect(resolveSameOriginUrl("next", "https://example.com/api/")).toBe(
+      "https://example.com/api/next",
+    );
+    expect(() => resolveSameOriginUrl("/next", "not-a-url")).toThrow(
+      "base URL is invalid",
+    );
+
+    const prev = process.env.TEST_FAIL_CLOSED_ALLOWED;
+    try {
+      process.env.TEST_FAIL_CLOSED_ALLOWED = "admin:hunter2@internal.example";
+      expect(() =>
+        resolveAllowedBaseUrl("https://other.example", {
+          envVars: ["TEST_FAIL_CLOSED_ALLOWED"],
+          allowBareEnvHosts: true,
+          serviceName: "Demo",
+        }),
+      ).toThrow(/\[REDACTED\]@internal\.example/);
+
+      process.env.TEST_FAIL_CLOSED_ALLOWED =
+        "ftp://admin:hunter2@internal.example/?token=secret123";
+      expect(() =>
+        resolveAllowedBaseUrl("https://other.example", {
+          envVars: ["TEST_FAIL_CLOSED_ALLOWED"],
+          serviceName: "Demo",
+        }),
+      ).toThrow(
+        'TEST_FAIL_CLOSED_ALLOWED entry "ftp://[REDACTED]@internal.example/" must use https:.',
+      );
+
+      process.env.TEST_FAIL_CLOSED_ALLOWED = "http://corp.internal";
+      expect(() =>
+        resolveAllowedBaseUrl("https://evil.example.com", {
+          envVars: ["TEST_FAIL_CLOSED_ALLOWED"],
+          ignoreInvalidEnvEntries: true,
+          serviceName: "Demo",
+        }),
+      ).toThrow("is not in the allowlist");
+
+      process.env.TEST_FAIL_CLOSED_ALLOWED = " , ";
+      expect(() =>
+        resolveAllowedBaseUrl("https://evil.example.com", {
+          envVars: ["TEST_FAIL_CLOSED_ALLOWED"],
+          ignoreInvalidEnvEntries: true,
+          serviceName: "Demo",
+        }),
+      ).toThrow("is not in the allowlist");
+    } finally {
+      if (prev === undefined) {
+        delete process.env.TEST_FAIL_CLOSED_ALLOWED;
+      } else {
+        process.env.TEST_FAIL_CLOSED_ALLOWED = prev;
+      }
+    }
+
+    expect(() =>
+      resolveAllowedBaseUrl("https://evil.example.com", {
+        builtinOrigins: ["https://api.example.com"],
+        serviceName: "Demo",
+      }),
+    ).toThrow(/^Demo base URL "evil\.example\.com" is not in the allowlist\.$/);
+
+    expect(checkOperationDeadline({ deadlineAt: Number.NaN })).toEqual({
+      kind: "timeout",
+      message: "Operation deadline is invalid.",
+    });
+    expect(
+      parseLinkHeader(
+        '<https://example.com/a>; rel="next"; __proto__="pollute"',
+      )[0].params,
+    ).toEqual({ rel: "next" });
   });
 });

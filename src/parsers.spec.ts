@@ -4,11 +4,21 @@ import {
   expandDottedKeysSafe,
   isPlainRecord,
   parseIsoDate,
+  pickFirstString,
+  readDelimitedStringArray,
+  readNestedValue,
+  readOptionalBoolean,
+  readOptionalNumber,
   readOptionalRecord,
   readOptionalString,
   readRecord,
+  readRecordArray,
+  readScalarString,
   readString,
   readStringArray,
+  requireRecord,
+  requireRecordArray,
+  requireSafeInt,
   requireString,
 } from "./parsers.js";
 
@@ -121,5 +131,46 @@ describe("@bitsentry/plugin-sdk/parsers", () => {
       }),
     ).toThrow('Disallowed reserved object key "__proto__"');
     expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+  });
+
+  it("reads scalars, numbers, booleans, delimited arrays, strict integers, and records", () => {
+    expect(readScalarString(42)).toBe("42");
+    expect(readScalarString(true)).toBe("true");
+    expect(readScalarString("  ", "fb")).toBe("fb");
+    expect(pickFirstString(null, "  ", 99, "later")).toBe("99");
+    expect(pickFirstString(null, undefined)).toBeUndefined();
+
+    expect(readOptionalNumber(" 3.5 ")).toBe(3.5);
+    expect(readOptionalNumber(Number.NaN)).toBeUndefined();
+    expect(readOptionalNumber("   ")).toBeUndefined();
+
+    expect(readOptionalBoolean("true")).toBe(true);
+    expect(readOptionalBoolean("false")).toBe(false);
+    expect(readOptionalBoolean("yes")).toBeUndefined();
+
+    expect(readDelimitedStringArray("a, b\nc\r\n ")).toEqual(["a", "b", "c"]);
+    expect(readDelimitedStringArray([" x ", 1, "y"])).toEqual(["x", "y"]);
+
+    expect(requireSafeInt(undefined, "limit", { fallback: 25, max: 100 })).toBe(
+      25,
+    );
+    expect(requireSafeInt(10, "limit", { min: 1, max: 100 })).toBe(10);
+    expect(() => requireSafeInt(1.5, "limit")).toThrow(
+      "limit must be an integer",
+    );
+    expect(() => requireSafeInt(0, "limit", { min: 1, max: 10 })).toThrow(
+      "between 1 and 10",
+    );
+
+    expect(requireRecord({ a: 1 }, "payload")).toEqual({ a: 1 });
+    expect(() => requireRecord([], "payload")).toThrow("JSON object");
+    expect(requireRecordArray([{ id: 1 }], "items")).toEqual([{ id: 1 }]);
+    expect(() => requireRecordArray(["bad"], "items")).toThrow("JSON object");
+    expect(readRecordArray([{ a: 1 }, "skip", null, { b: 2 }])).toEqual([
+      { a: 1 },
+      { b: 2 },
+    ]);
+    expect(readNestedValue({ a: { b: { c: 7 } } }, "a.b.c")).toBe(7);
+    expect(readNestedValue({ a: null }, "a.b")).toBeUndefined();
   });
 });

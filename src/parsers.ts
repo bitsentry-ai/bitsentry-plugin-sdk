@@ -97,6 +97,182 @@ export function readStringArray(value: unknown): string[] {
 }
 
 /**
+ * Coerces a trimmed non-empty string, finite number, or boolean into a string,
+ * returning fallback for empty strings, non-finite numbers, or other types.
+ */
+export function readScalarString(value: unknown, fallback = ""): string {
+  if (typeof value === "string") {
+    const normalized = value.trim();
+    return normalized.length > 0 ? normalized : fallback;
+  }
+  if (
+    (typeof value === "number" && Number.isFinite(value)) ||
+    typeof value === "boolean"
+  ) {
+    return String(value);
+  }
+  return fallback;
+}
+
+/**
+ * Returns the first non-empty scalar string from values, or undefined when none match.
+ */
+export function pickFirstString(
+  ...values: readonly unknown[]
+): string | undefined {
+  for (const value of values) {
+    const normalized = readScalarString(value);
+    if (normalized.length > 0) {
+      return normalized;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Reads a finite number from a numeric value or trimmed numeric string,
+ * returning undefined otherwise.
+ */
+export function readOptionalNumber(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Reads a boolean from a boolean value or the exact strings "true" / "false".
+ */
+export function readOptionalBoolean(value: unknown): boolean | undefined {
+  if (value === true || value === "true") {
+    return true;
+  }
+  if (value === false || value === "false") {
+    return false;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts trimmed non-empty strings from either an array or a comma/newline-delimited string.
+ */
+export function readDelimitedStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return readStringArray(value);
+  }
+  if (typeof value === "string") {
+    return readStringArray(value.split(/\r?\n|,/));
+  }
+  return [];
+}
+
+/** Options controlling requireSafeInt bounds and optional fallback. */
+export type RequireSafeIntOptions = {
+  min?: number;
+  max?: number;
+  fallback?: number;
+};
+
+/**
+ * Validates that value is a safe integer within [min, max] (defaulting to
+ * [1, Number.MAX_SAFE_INTEGER]), or returns fallback when value is undefined.
+ */
+export function requireSafeInt(
+  value: unknown,
+  fieldName: string,
+  options?: RequireSafeIntOptions,
+): number {
+  if (value === undefined && options?.fallback !== undefined) {
+    return options.fallback;
+  }
+  const min = options?.min ?? 1;
+  const max = options?.max ?? Number.MAX_SAFE_INTEGER;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new Error(
+      `${fieldName} must be an integer between ${String(min)} and ${String(max)}.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Requires value to be a plain record or throws a clear error naming label.
+ */
+export function requireRecord(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return value;
+}
+
+/**
+ * Requires value to be an array whose elements are all plain records.
+ */
+export function requireRecordArray(
+  value: unknown,
+  label: string,
+): Record<string, unknown>[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected ${label} to be a JSON array.`);
+  }
+  const records: Record<string, unknown>[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) {
+      throw new Error(`Expected every item in ${label} to be a JSON object.`);
+    }
+    records.push(item);
+  }
+  return records;
+}
+
+/**
+ * Returns all plain record items from an array, or an empty array for non-arrays.
+ */
+export function readRecordArray(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const records: Record<string, unknown>[] = [];
+  for (const item of value) {
+    if (isPlainRecord(item)) {
+      records.push(item);
+    }
+  }
+  return records;
+}
+
+/**
+ * Traverses a dot-separated path across nested plain records, returning undefined if any segment is missing.
+ */
+export function readNestedValue(source: unknown, dottedPath: string): unknown {
+  let current = source;
+  for (const segment of dottedPath.split(".")) {
+    const record = readOptionalRecord(current);
+    if (record === undefined) {
+      return undefined;
+    }
+    current = Object.hasOwn(record, segment) ? record[segment] : undefined;
+  }
+  return current;
+}
+
+/**
  * Coerces a finite number into an integer clamped between min (default 1) and max,
  * returning fallback when the input is not a finite number.
  */
