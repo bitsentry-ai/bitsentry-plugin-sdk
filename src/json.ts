@@ -76,71 +76,61 @@ function checkMemoizedNode(
   return { ok: true, height: knownHeight };
 }
 
-function validateArray(
-  items: readonly unknown[],
+function forbiddenKeyReason(
+  key: string,
   state: ValidationState,
-  depth: number,
-): NodeCheckResult {
-  const cached = checkMemoizedNode(items, state, depth);
-  if (cached !== undefined) {
-    return cached;
+): string | undefined {
+  if (RESERVED_OBJECT_KEYS.has(key)) {
+    return `Reserved object key "${key}" is not allowed.`;
   }
-  state.seen.add(items);
-  let maxChildHeight = 0;
-  try {
-    for (const item of items) {
-      const result = validateJsonNode(item, state, depth + 1);
-      if (!result.ok) {
-        return result;
-      }
-      if (result.height + 1 > maxChildHeight) {
-        maxChildHeight = result.height + 1;
-      }
-    }
-    state.validatedHeights.set(items, maxChildHeight);
-    return { ok: true, height: maxChildHeight };
-  } finally {
-    state.seen.delete(items);
+  if (state.forbiddenKeys?.has(key) === true) {
+    return `Forbidden object key "${key}" is not allowed.`;
+  }
+  return undefined;
+}
+
+function* arrayChildren(
+  items: readonly unknown[],
+): Generator<readonly [undefined, unknown]> {
+  for (const item of items) {
+    yield [undefined, item];
   }
 }
 
-function validateRecord(
-  record: Record<string, unknown>,
+function validateContainer(
+  node: readonly unknown[] | Record<string, unknown>,
   state: ValidationState,
   depth: number,
 ): NodeCheckResult {
-  const cached = checkMemoizedNode(record, state, depth);
+  const cached = checkMemoizedNode(node, state, depth);
   if (cached !== undefined) {
     return cached;
   }
-  state.seen.add(record);
+  state.seen.add(node);
   let maxChildHeight = 0;
   try {
-    for (const [key, item] of Object.entries(record)) {
-      if (RESERVED_OBJECT_KEYS.has(key)) {
-        return {
-          ok: false,
-          reason: `Reserved object key "${key}" is not allowed.`,
-        };
-      }
-      if (state.forbiddenKeys?.has(key) === true) {
-        return {
-          ok: false,
-          reason: `Forbidden object key "${key}" is not allowed.`,
-        };
+    let children: Iterable<readonly [string | undefined, unknown]>;
+    if (Array.isArray(node)) {
+      children = arrayChildren(node);
+    } else {
+      children = Object.entries(node);
+    }
+    for (const [key, item] of children) {
+      const reason =
+        key === undefined ? undefined : forbiddenKeyReason(key, state);
+      if (reason !== undefined) {
+        return { ok: false, reason };
       }
       const result = validateJsonNode(item, state, depth + 1);
       if (!result.ok) {
         return result;
       }
-      if (result.height + 1 > maxChildHeight) {
-        maxChildHeight = result.height + 1;
-      }
+      maxChildHeight = Math.max(maxChildHeight, result.height + 1);
     }
-    state.validatedHeights.set(record, maxChildHeight);
+    state.validatedHeights.set(node, maxChildHeight);
     return { ok: true, height: maxChildHeight };
   } finally {
-    state.seen.delete(record);
+    state.seen.delete(node);
   }
 }
 
@@ -171,16 +161,13 @@ function validateJsonNode(
       reason: "Non-finite numbers are not JSON-serializable.",
     };
   }
-  if (Array.isArray(value)) {
-    return validateArray(value, state, depth);
-  }
-  if (!isPlainObject(value)) {
+  if (!Array.isArray(value) && !isPlainObject(value)) {
     return {
       ok: false,
       reason: "Only plain objects, arrays, and JSON primitives are allowed.",
     };
   }
-  return validateRecord(value, state, depth);
+  return validateContainer(value, state, depth);
 }
 
 /**

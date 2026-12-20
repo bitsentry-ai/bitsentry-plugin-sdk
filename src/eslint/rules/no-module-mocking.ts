@@ -1,6 +1,11 @@
 /* License: Adapted from dmmulroy/anti-slop no-module-mocking (MIT, Copyright (c) 2026 Dillon Mulroy). */
 import type { Rule, Scope, SourceCode } from "eslint";
-import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
+import {
+  hasNodeType,
+  importedSpecifierName,
+  isAstRecord,
+  isSourceLocation,
+} from "./ast-guards.js";
 
 const TYPE_DEFINITION_KINDS = new Set<string>(["Type"]);
 const MODULE_MOCK_METHODS = new Set([
@@ -22,22 +27,6 @@ function resolveVariable(
       return variable;
     }
     scope = scope.upper;
-  }
-  return undefined;
-}
-
-function importedName(node: Scope.Definition["node"]): string | undefined {
-  if (!hasNodeType(node, "ImportSpecifier") || !isAstRecord(node.imported)) {
-    return undefined;
-  }
-  if (
-    node.imported.type === "Identifier" &&
-    typeof node.imported.name === "string"
-  ) {
-    return node.imported.name;
-  }
-  if (typeof node.imported.value === "string") {
-    return node.imported.value;
   }
   return undefined;
 }
@@ -71,7 +60,7 @@ function isTestFrameworkImport(definition: Scope.Definition): boolean {
     return false;
   }
   const source = definition.parent.source.value;
-  const name = importedName(definition.node);
+  const name = importedSpecifierName(definition.node);
   return (
     (source === "vitest" && name === "vi") ||
     (source === "@jest/globals" && name === "jest")

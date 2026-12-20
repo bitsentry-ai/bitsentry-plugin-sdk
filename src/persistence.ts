@@ -98,14 +98,21 @@ function matchesField(
   }
 }
 
-function assertValidJsonSnapshot(
+function credentialKeysOf(
+  descriptor: DesktopPluginDescriptor,
+): ReadonlySet<string> {
+  return new Set(descriptor.auth.fields.map(({ key }) => key));
+}
+
+function cloneJsonSnapshot(
+  forbiddenKeys: ReadonlySet<string>,
   value: unknown,
-  credentialKeys: ReadonlySet<string>,
-): void {
-  const verdict = validateJsonValue(value, { forbiddenKeys: credentialKeys });
-  if (!verdict.ok) {
+): unknown {
+  const snapshot: unknown = structuredClone(value);
+  if (!validateJsonValue(snapshot, { forbiddenKeys }).ok) {
     invalid();
   }
+  return snapshot;
 }
 
 function assertFieldsMatch(
@@ -144,11 +151,7 @@ export function validatePluginConnectionShape(
     throw new PluginPersistenceError("upgrade_required");
   }
   try {
-    const value: unknown = structuredClone(input);
-    const credentialKeys = new Set(
-      descriptor.auth.fields.map((field) => field.key),
-    );
-    assertValidJsonSnapshot(value, credentialKeys);
+    const value = cloneJsonSnapshot(credentialKeysOf(descriptor), input);
     if (!isPlainObject(value)) {
       invalid();
     }
@@ -206,20 +209,16 @@ export function validatePluginResourceState(
     invalid();
   }
   try {
-    const credentialKeys = new Set(
-      plugin.auth.fields.map((field) => field.key),
-    );
-    const snapshot: unknown = structuredClone(state);
-    assertValidJsonSnapshot(snapshot, credentialKeys);
-    const result: unknown = structuredClone(
+    const credentialKeys = credentialKeysOf(plugin);
+    const snapshot = cloneJsonSnapshot(credentialKeys, state);
+    return cloneJsonSnapshot(
+      credentialKeys,
       plugin.persistence.validateResourceState({
         resourceType,
         version,
         state: snapshot,
       }),
     );
-    assertValidJsonSnapshot(result, credentialKeys);
-    return result;
   } catch {
     return invalid();
   }
@@ -245,11 +244,7 @@ export function upgradePluginConnectionConfig(
     throw new PluginPersistenceError("upgrade_required");
   }
   try {
-    const snapshot: unknown = structuredClone(input);
-    const credentialKeys = new Set(
-      plugin.auth.fields.map((field) => field.key),
-    );
-    assertValidJsonSnapshot(snapshot, credentialKeys);
+    const snapshot = cloneJsonSnapshot(credentialKeysOf(plugin), input);
     if (!isPlainObject(snapshot)) {
       invalid();
     }

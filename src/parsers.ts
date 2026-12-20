@@ -21,10 +21,7 @@ export function isPlainRecord(
  * Returns the input when it is a plain record, or an empty object otherwise.
  */
 export function readRecord(value: unknown): Record<string, unknown> {
-  if (isPlainRecord(value)) {
-    return value;
-  }
-  return {};
+  return readOptionalRecord(value) ?? {};
 }
 
 /**
@@ -43,26 +40,18 @@ export function readOptionalRecord(
  * Returns a trimmed non-empty string when given a string, or the fallback.
  */
 export function readString(value: unknown, fallback = ""): string {
-  if (typeof value === "string") {
-    const normalized = value.trim();
-    if (normalized.length > 0) {
-      return normalized;
-    }
-  }
-  return fallback;
+  return readOptionalString(value) ?? fallback;
 }
 
 /**
  * Returns a trimmed non-empty string, or undefined if missing or blank.
  */
 export function readOptionalString(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const normalized = value.trim();
-    if (normalized.length > 0) {
-      return normalized;
-    }
+  if (typeof value !== "string") {
+    return undefined;
   }
-  return undefined;
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 /**
@@ -86,11 +75,9 @@ export function readStringArray(value: unknown): string[] {
   }
   const result: string[] = [];
   for (const item of value) {
-    if (typeof item === "string") {
-      const normalized = item.trim();
-      if (normalized.length > 0) {
-        result.push(normalized);
-      }
+    const normalized = readOptionalString(item);
+    if (normalized !== undefined) {
+      result.push(normalized);
     }
   }
   return result;
@@ -102,8 +89,7 @@ export function readStringArray(value: unknown): string[] {
  */
 export function readScalarString(value: unknown, fallback = ""): string {
   if (typeof value === "string") {
-    const normalized = value.trim();
-    return normalized.length > 0 ? normalized : fallback;
+    return readString(value, fallback);
   }
   if (
     (typeof value === "number" && Number.isFinite(value)) ||
@@ -245,16 +231,7 @@ export function requireRecordArray(
  * Returns all plain record items from an array, or an empty array for non-arrays.
  */
 export function readRecordArray(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const records: Record<string, unknown>[] = [];
-  for (const item of value) {
-    if (isPlainRecord(item)) {
-      records.push(item);
-    }
-  }
-  return records;
+  return Array.isArray(value) ? value.filter(isPlainRecord) : [];
 }
 
 /**
@@ -397,20 +374,7 @@ function sanitizeNestedValue(
       `Nested value exceeds maximum depth of ${String(DEFAULT_MAX_JSON_DEPTH)} in dotted key expansion.`,
     );
   }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      throw new Error("Circular reference in dotted key expansion.");
-    }
-    seen.add(value);
-    try {
-      return value.map((item) =>
-        sanitizeNestedValue(item, owned, seen, depth + 1),
-      );
-    } finally {
-      seen.delete(value);
-    }
-  }
-  if (!isPlainRecord(value)) {
+  if (!Array.isArray(value) && !isPlainRecord(value)) {
     return value;
   }
   if (seen.has(value)) {
@@ -418,6 +382,11 @@ function sanitizeNestedValue(
   }
   seen.add(value);
   try {
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        sanitizeNestedValue(item, owned, seen, depth + 1),
+      );
+    }
     const copy = createSafeRecord(owned);
     for (const [key, entry] of Object.entries(value)) {
       assertSafeKey(key);

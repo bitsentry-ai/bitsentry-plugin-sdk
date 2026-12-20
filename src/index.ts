@@ -500,26 +500,27 @@ export type DesktopPluginBuildDataSourceProbeAuthHandler = (
   context: DesktopPluginBuildDataSourceProbeAuthContext,
 ) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
+function functionSchema<T>(name: string): z.ZodCustom<T, T> {
+  return z.custom<T>(
+    (value) => typeof value === "function",
+    `${name} must be a function.`,
+  );
+}
+
 /** Strict schema for executable data-source hooks on a desktop code plugin. */
 export const desktopCodePluginDataSourceSchema = z.strictObject({
-  resolveSetup: z
-    .custom<DesktopPluginResolveDataSourceSetupHandler>(
-      (value) => typeof value === "function",
-      "resolveSetup must be a function.",
-    )
-    .optional(),
-  buildAuth: z
-    .custom<DesktopPluginBuildDataSourceAuthHandler>(
-      (value) => typeof value === "function",
-      "buildAuth must be a function.",
-    )
-    .optional(),
-  buildProbeAuth: z
-    .custom<DesktopPluginBuildDataSourceProbeAuthHandler>(
-      (value) => typeof value === "function",
-      "buildProbeAuth must be a function.",
-    )
-    .optional(),
+  resolveSetup:
+    functionSchema<DesktopPluginResolveDataSourceSetupHandler>(
+      "resolveSetup",
+    ).optional(),
+  buildAuth:
+    functionSchema<DesktopPluginBuildDataSourceAuthHandler>(
+      "buildAuth",
+    ).optional(),
+  buildProbeAuth:
+    functionSchema<DesktopPluginBuildDataSourceProbeAuthHandler>(
+      "buildProbeAuth",
+    ).optional(),
   probeProjectIdentity: z.enum(["id", "slug"]).optional(),
 });
 
@@ -531,10 +532,7 @@ export type DesktopCodePluginDataSource = z.infer<
 /** Strict schema for an executable action on a desktop code plugin. */
 export const desktopCodePluginActionSchema = z.strictObject({
   ...desktopPluginActionDefinitionSchema.shape,
-  execute: z.custom<DesktopPluginCodeActionHandler>(
-    (value) => typeof value === "function",
-    "execute must be a function.",
-  ),
+  execute: functionSchema<DesktopPluginCodeActionHandler>("execute"),
 });
 
 /** Executable action on a desktop code plugin. */
@@ -561,22 +559,17 @@ export interface DesktopPluginPersistenceHandlers {
 
 /** Strict schema for executable persistence handlers on a desktop code plugin. */
 export const desktopCodePluginPersistenceSchema = z.strictObject({
-  validateConfig: z.custom<DesktopPluginPersistenceHandlers["validateConfig"]>(
-    (value) => typeof value === "function",
-    "validateConfig must be a function.",
-  ),
-  upgradeConfig: z
-    .custom<NonNullable<DesktopPluginPersistenceHandlers["upgradeConfig"]>>(
-      (value) => typeof value === "function",
-      "upgradeConfig must be a function.",
-    )
-    .optional(),
-  validateResourceState: z.custom<
+  validateConfig:
+    functionSchema<DesktopPluginPersistenceHandlers["validateConfig"]>(
+      "validateConfig",
+    ),
+  upgradeConfig:
+    functionSchema<
+      NonNullable<DesktopPluginPersistenceHandlers["upgradeConfig"]>
+    >("upgradeConfig").optional(),
+  validateResourceState: functionSchema<
     DesktopPluginPersistenceHandlers["validateResourceState"]
-  >(
-    (value) => typeof value === "function",
-    "validateResourceState must be a function.",
-  ),
+  >("validateResourceState"),
 });
 
 /** Strict schema for a complete executable desktop code plugin module. */
@@ -713,152 +706,32 @@ export function buildPluginInputSchema(
   });
 }
 
-const READ_LEADING_VERBS = new Set([
-  "check",
-  "count",
-  "describe",
-  "diff",
-  "download",
-  "export",
-  "fetch",
-  "find",
-  "get",
-  "health",
-  "inspect",
-  "list",
-  "lookup",
-  "ping",
-  "preview",
-  "probe",
-  "query",
-  "read",
-  "search",
-  "show",
-  "status",
-  "test",
-  "validate",
-  "verify",
-  "view",
-  "whoami",
-]);
+function wordSet(words: string): ReadonlySet<string> {
+  return new Set(words.trim().split(/\s+/));
+}
 
-const MUTATING_VERBS = new Set([
-  "ack",
-  "acknowledge",
-  "add",
-  "apply",
-  "approve",
-  "archive",
-  "assign",
-  "attach",
-  "block",
-  "cancel",
-  "clear",
-  "clone",
-  "close",
-  "comment",
-  "copy",
-  "create",
-  "delete",
-  "deploy",
-  "destroy",
-  "detach",
-  "disable",
-  "drop",
-  "edit",
-  "enable",
-  "escalate",
-  "exchange",
-  "exec",
-  "execute",
-  "flush",
-  "grant",
-  "import",
-  "insert",
-  "install",
-  "invite",
-  "invoke",
-  "kill",
-  "label",
-  "link",
-  "lock",
-  "merge",
-  "migrate",
-  "modify",
-  "move",
-  "mute",
-  "patch",
-  "pause",
-  "post",
-  "publish",
-  "purge",
-  "put",
-  "reboot",
-  "refresh",
-  "reject",
-  "remediate",
-  "remove",
-  "rename",
-  "reopen",
-  "replace",
-  "reply",
-  "reset",
-  "resolve",
-  "restart",
-  "restore",
-  "resume",
-  "revert",
-  "revoke",
-  "rollback",
-  "rotate",
-  "run",
-  "save",
-  "scale",
-  "send",
-  "set",
-  "shutdown",
-  "silence",
-  "start",
-  "stop",
-  "submit",
-  "sync",
-  "tag",
-  "terminate",
-  "transition",
-  "trigger",
-  "truncate",
-  "unarchive",
-  "uninstall",
-  "unlabel",
-  "unlink",
-  "unmute",
-  "unpublish",
-  "untag",
-  "update",
-  "upgrade",
-  "upload",
-  "upsert",
-  "wipe",
-  "write",
-]);
+const READ_LEADING_VERBS = wordSet(`
+  check count describe diff download export fetch find get health inspect list
+  lookup ping preview probe query read search show status test validate verify
+  view whoami
+`);
 
-const DESTRUCTIVE_VERBS = new Set([
-  "delete",
-  "destroy",
-  "drop",
-  "kill",
-  "purge",
-  "reboot",
-  "remove",
-  "reset",
-  "revoke",
-  "rollback",
-  "shutdown",
-  "terminate",
-  "truncate",
-  "uninstall",
-  "wipe",
-]);
+const MUTATING_VERBS = wordSet(`
+  ack acknowledge add apply approve archive assign attach block cancel clear
+  clone close comment copy create delete deploy destroy detach disable drop
+  edit enable escalate exchange exec execute flush grant import insert install
+  invite invoke kill label link lock merge migrate modify move mute patch
+  pause post publish purge put reboot refresh reject remediate remove rename
+  reopen replace reply reset resolve restart restore resume revert revoke
+  rollback rotate run save scale send set shutdown silence start stop submit
+  sync tag terminate transition trigger truncate unarchive uninstall unlabel
+  unlink unmute unpublish untag update upgrade upload upsert wipe write
+`);
+
+const DESTRUCTIVE_VERBS = wordSet(`
+  delete destroy drop kill purge reboot remove reset revoke rollback shutdown
+  terminate truncate uninstall wipe
+`);
 
 const MIN_DESTRUCTIVE_DESCRIPTION_LENGTH = 10;
 

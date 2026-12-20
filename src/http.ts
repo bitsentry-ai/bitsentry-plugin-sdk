@@ -1,3 +1,4 @@
+import { sleepWithSignal, toAbortError } from "./abort.js";
 import type { DesktopPluginOperationContext } from "./index.js";
 import { isPlainObject, RESERVED_OBJECT_KEYS } from "./json.js";
 import { readOptionalString } from "./parsers.js";
@@ -8,6 +9,8 @@ export const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
 /** Default maximum HTTP response body size in bytes (2 MiB). */
 export const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
+export { toAbortError } from "./abort.js";
+
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MAX_ERROR_BODY_CHARS = 300;
 const MAX_RETURNED_BODY_TEXT_CHARS = 4_096;
@@ -17,6 +20,7 @@ const DEFAULT_MAX_BACKOFF_MS = 5_000;
 const DEFAULT_MAX_RETRIES = 2;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const EMPTY_BODY_STATUSES = new Set([204, 205, 304]);
+const REDIRECT_ERROR = "HTTP redirects are not allowed.";
 const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c)/i;
 
 const REDACTION_PATTERNS: readonly [RegExp, string][] = [
@@ -74,6 +78,13 @@ function sanitizeUrlForError(rawUrl: string): string {
   );
 }
 
+function hasEncodedTraversal(pathname: string, rawPath: string): boolean {
+  return (
+    ENCODED_TRAVERSAL_PATTERN.test(pathname) ||
+    ENCODED_TRAVERSAL_PATTERN.test(rawPath)
+  );
+}
+
 function clampTimeoutMs(ms: number): number {
   if (ms <= 0) {
     return 0;
@@ -111,32 +122,24 @@ export function deadlineSignal(
   operation?: DesktopPluginOperationContext,
   defaultTimeoutMs?: number,
 ): DeadlineSignalResult {
-  const noop = (): void => undefined;
+  const cleanup = (): void => undefined;
   const parentSignal = operation?.signal;
   if (parentSignal?.aborted === true) {
-    return { signal: parentSignal, remainingMs: 0, cleanup: noop };
+    return { signal: parentSignal, remainingMs: 0, cleanup };
   }
-
   const remainingMs = computeRemainingMs(operation, defaultTimeoutMs);
   if (remainingMs <= 0) {
-    return {
-      signal: AbortSignal.abort(
-        new DOMException("Operation deadline exceeded.", "TimeoutError"),
-      ),
-      remainingMs: 0,
-      cleanup: noop,
-    };
+    const reason = new DOMException(
+      "Operation deadline exceeded.",
+      "TimeoutError",
+    );
+    return { signal: AbortSignal.abort(reason), remainingMs: 0, cleanup };
   }
-
-  const timeoutSignal = AbortSignal.timeout(remainingMs);
-  if (parentSignal === undefined) {
-    return { signal: timeoutSignal, remainingMs, cleanup: noop };
+  let signal = AbortSignal.timeout(remainingMs);
+  if (parentSignal !== undefined) {
+    signal = AbortSignal.any([parentSignal, signal]);
   }
-  return {
-    signal: AbortSignal.any([parentSignal, timeoutSignal]),
-    remainingMs,
-    cleanup: noop,
-  };
+  return { signal, remainingMs, cleanup };
 }
 
 type ParsedAllowedEntry = {
@@ -184,16 +187,7 @@ export function parseAllowedBaseUrls(
       .filter((item) => item.length > 0);
   }
   const source = rawItems.length > 0 ? rawItems : defaults;
-  const seen = new Set<string>();
-  const allowed: string[] = [];
-  for (const item of source) {
-    const entry = parseAllowedEntry(item);
-    if (!seen.has(entry.normalized)) {
-      seen.add(entry.normalized);
-      allowed.push(entry.normalized);
-    }
-  }
-  return allowed;
+  return [...new Set(source.map((item) => parseAllowedEntry(item).normalized))];
 }
 
 /** Options controlling validateBaseUrl enforcement. */
@@ -294,10 +288,7 @@ export function validateBaseUrl(
   assertValidProtocol(parsed.protocol, options?.allowHttp === true);
 
   const rawPath = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
-  if (
-    ENCODED_TRAVERSAL_PATTERN.test(parsed.pathname) ||
-    ENCODED_TRAVERSAL_PATTERN.test(rawPath)
-  ) {
+  if (hasEncodedTraversal(parsed.pathname, rawPath)) {
     throw new Error("Base URL must not contain encoded path traversal.");
   }
 
@@ -309,18 +300,6 @@ export function validateBaseUrl(
 
   assertAllowedBaseUrl(parsed, options?.allowedOrigins);
   return parsed;
-}
-
-/** Converts an AbortSignal's reason into an Error instance. */
-export function toAbortError(signal: AbortSignal | null | undefined): Error {
-  const reason: unknown = signal?.reason;
-  if (reason instanceof Error) {
-    return reason;
-  }
-  if (typeof reason === "string" && reason.length > 0) {
-    return new DOMException(reason, "AbortError");
-  }
-  return new DOMException("The operation was aborted.", "AbortError");
 }
 
 function checkContentLengthHeader(response: Response, maxBytes: number): void {
@@ -465,11 +444,8 @@ export function parseRetryAfterMs(
   header: string | null,
   maxMs = DEFAULT_MAX_RETRY_AFTER_MS,
 ): number | undefined {
-  if (header === null) {
-    return undefined;
-  }
-  const trimmed = header.trim();
-  if (trimmed.length === 0) {
+  const trimmed = readOptionalString(header);
+  if (trimmed === undefined) {
     return undefined;
   }
   if (/^\d+$/.test(trimmed)) {
@@ -503,37 +479,23 @@ function replacePercentEncodedCaseInsensitive(
 }
 
 function redactSingleSecret(text: string, secret: string): string {
-  let redacted = text.split(secret).join("[REDACTED]");
-
   const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-  if (jsonEscaped !== secret && jsonEscaped.length > 0) {
-    redacted = redacted.split(jsonEscaped).join("[REDACTED]");
+  const literalForms = [secret, jsonEscaped, jsonEscaped.replace(/\//g, "\\/")];
+  let redacted = text;
+  for (const form of new Set(literalForms)) {
+    redacted = redacted.split(form).join("[REDACTED]");
   }
-  const slashEscaped = jsonEscaped.replace(/\//g, "\\/");
-  if (slashEscaped !== jsonEscaped && slashEscaped.length > 0) {
-    redacted = redacted.split(slashEscaped).join("[REDACTED]");
-  }
-
   const encoded = encodeURIComponent(secret);
-  if (encoded !== secret && encoded.length > 0) {
-    redacted = replacePercentEncodedCaseInsensitive(redacted, encoded);
+  const percentForms = [
+    encoded,
+    encoded.replace(/%20/g, "+"),
+    new URLSearchParams([["k", secret]]).toString().slice(2),
+  ];
+  for (const form of new Set(percentForms)) {
+    if (form !== secret) {
+      redacted = replacePercentEncodedCaseInsensitive(redacted, form);
+    }
   }
-  const formEncoded = encoded.replace(/%20/g, "+");
-  if (formEncoded !== encoded && formEncoded.length > 0) {
-    redacted = replacePercentEncodedCaseInsensitive(redacted, formEncoded);
-  }
-  const urlSearchEncoded = new URLSearchParams([["k", secret]])
-    .toString()
-    .slice(2);
-  if (
-    urlSearchEncoded !== secret &&
-    urlSearchEncoded !== encoded &&
-    urlSearchEncoded !== formEncoded &&
-    urlSearchEncoded.length > 0
-  ) {
-    redacted = replacePercentEncodedCaseInsensitive(redacted, urlSearchEncoded);
-  }
-
   return redacted;
 }
 
@@ -592,22 +554,15 @@ export function redactText(text: string, options?: RedactTextOptions): string {
  * surrounded by whitespace) for redaction.
  */
 export function collectSecrets(...values: readonly unknown[]): string[] {
-  const seen = new Set<string>();
-  const secrets: string[] = [];
-  const push = (entry: string): void => {
-    if (entry.length > 0 && !seen.has(entry)) {
-      seen.add(entry);
-      secrets.push(entry);
-    }
-  };
+  const secrets = new Set<string>();
   for (const raw of values) {
-    if (typeof raw !== "string" || raw.length === 0) {
-      continue;
+    if (typeof raw === "string" && raw.length > 0) {
+      secrets.add(raw);
+      secrets.add(raw.trim());
     }
-    push(raw);
-    push(raw.trim());
   }
-  return secrets;
+  secrets.delete("");
+  return [...secrets];
 }
 
 /** Options controlling formatRedactedHttpError. */
@@ -684,15 +639,10 @@ export type FetchJsonResult =
     };
 
 function isAbortOrTimeoutError(error: unknown, signal: AbortSignal): boolean {
-  if (signal.aborted) {
-    return true;
-  }
-  if (error instanceof DOMException) {
-    return error.name === "AbortError" || error.name === "TimeoutError";
-  }
   return (
-    error instanceof Error &&
-    (error.name === "AbortError" || error.name === "TimeoutError")
+    signal.aborted ||
+    ((error instanceof DOMException || error instanceof Error) &&
+      (error.name === "AbortError" || error.name === "TimeoutError"))
   );
 }
 
@@ -710,25 +660,25 @@ function isRedirectMessage(text: string): boolean {
   );
 }
 
+function causeMessage(error: Error): string | undefined {
+  const cause: unknown = error.cause;
+  if (cause instanceof Error) {
+    return cause.message;
+  }
+  if (isPlainObject(cause) && typeof cause.message === "string") {
+    return cause.message;
+  }
+  return undefined;
+}
+
 function isRedirectError(error: unknown): boolean {
   if (!(error instanceof Error)) {
     return false;
   }
-  if (isRedirectMessage(error.message)) {
-    return true;
-  }
-  const cause: unknown = error.cause;
-  if (cause instanceof Error && isRedirectMessage(cause.message)) {
-    return true;
-  }
-  if (
-    isPlainObject(cause) &&
-    typeof cause.message === "string" &&
-    isRedirectMessage(cause.message)
-  ) {
-    return true;
-  }
-  return false;
+  return (
+    isRedirectMessage(error.message) ||
+    isRedirectMessage(causeMessage(error) ?? "")
+  );
 }
 
 function isBodyLimitError(error: unknown): boolean {
@@ -750,26 +700,6 @@ function computeExponentialBackoffMs(
   return Math.floor(exponential * (0.5 + Math.random() * 0.5));
 }
 
-function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(toAbortError(signal));
-  }
-  if (ms <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(toAbortError(signal));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 type PreparedFetchRequest = {
   method: string;
   headers: Headers;
@@ -779,16 +709,6 @@ type PreparedFetchRequest = {
   baseBackoffMs: number;
   maxBackoffMs: number;
 };
-
-function validateFiniteNonNegative(
-  value: number,
-  name: string,
-): string | undefined {
-  if (!Number.isFinite(value) || value < 0) {
-    return `${name} must be a finite non-negative number.`;
-  }
-  return undefined;
-}
 
 function validateNumericFetchOptions(
   options: FetchJsonOptions | undefined,
@@ -801,13 +721,16 @@ function validateNumericFetchOptions(
   }
   const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
   const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
-  const baseError = validateFiniteNonNegative(baseBackoffMs, "baseBackoffMs");
-  if (baseError !== undefined) {
-    return { ok: false, error: baseError };
-  }
-  const maxError = validateFiniteNonNegative(maxBackoffMs, "maxBackoffMs");
-  if (maxError !== undefined) {
-    return { ok: false, error: maxError };
+  for (const [name, value] of [
+    ["baseBackoffMs", baseBackoffMs],
+    ["maxBackoffMs", maxBackoffMs],
+  ] as const) {
+    if (!Number.isFinite(value) || value < 0) {
+      return {
+        ok: false,
+        error: `${name} must be a finite non-negative number.`,
+      };
+    }
   }
   if (
     options?.timeoutMs !== undefined &&
@@ -850,11 +773,10 @@ function prepareHeadersAndBody(
     try {
       body = JSON.stringify(options.jsonBody);
     } catch (error) {
-      let message = "Failed to serialize jsonBody.";
       if (error instanceof Error) {
-        message = error.message;
+        return { ok: false, error: error.message };
       }
-      return { ok: false, error: message };
+      return { ok: false, error: "Failed to serialize jsonBody." };
     }
   }
   return { ok: true, headers, body };
@@ -903,17 +825,17 @@ function prepareFetchRequest(
 }
 
 function extractCauseDetail(error: Error): string | undefined {
-  const cause: unknown = error.cause;
-  if (cause instanceof Error && cause.message.length > 0) {
-    return cause.message;
+  const message = causeMessage(error);
+  if (message !== undefined && message.length > 0) {
+    return message;
   }
-  if (isPlainObject(cause)) {
-    if (typeof cause.message === "string" && cause.message.length > 0) {
-      return cause.message;
-    }
-    if (typeof cause.code === "string" && cause.code.length > 0) {
-      return cause.code;
-    }
+  const cause: unknown = error.cause;
+  if (
+    isPlainObject(cause) &&
+    typeof cause.code === "string" &&
+    cause.code.length > 0
+  ) {
+    return cause.code;
   }
   return undefined;
 }
@@ -930,12 +852,7 @@ function formatThrownFetchError(
     return { ok: false, status: 0, error: message, attempts };
   }
   if (isRedirectError(error)) {
-    return {
-      ok: false,
-      status: 0,
-      error: "HTTP redirects are not allowed.",
-      attempts,
-    };
+    return { ok: false, status: 0, error: REDIRECT_ERROR, attempts };
   }
   if (isAbortOrTimeoutError(error, signal)) {
     const timedOut = isTimeoutReason(error, signal);
@@ -947,11 +864,10 @@ function formatThrownFetchError(
   }
   let rawMessage = "Network request failed.";
   if (error instanceof Error) {
+    rawMessage = error.message;
     const causeDetail = extractCauseDetail(error);
-    if (causeDetail !== undefined && !error.message.includes(causeDetail)) {
-      rawMessage = `${error.message} (${causeDetail})`;
-    } else {
-      rawMessage = error.message;
+    if (causeDetail !== undefined && !rawMessage.includes(causeDetail)) {
+      rawMessage = `${rawMessage} (${causeDetail})`;
     }
   }
   return {
@@ -985,57 +901,30 @@ async function handleResponse(
     (response.status >= 300 && response.status < 400)
   ) {
     await response.body?.cancel().catch(() => undefined);
-    return {
-      ok: false,
-      status: 0,
-      error: "HTTP redirects are not allowed.",
-      attempts,
-    };
+    return { ok: false, status: 0, error: REDIRECT_ERROR, attempts };
   }
   const bodyText = await readBoundedText(response, maxBytes, signal);
-  if (!response.ok) {
-    return {
-      ok: false,
-      status: response.status,
-      headers: response.headers,
-      error: formatRedactedHttpError(response.status, bodyText, {
-        secrets: options?.secrets,
-      }),
-      bodyText: capRedactedBodyText(bodyText, options?.secrets),
-      attempts,
-    };
+  const { status, headers } = response;
+  const secrets = options?.secrets;
+  let error: string;
+  if (response.ok) {
+    const emptyAllowed =
+      method === "HEAD" ||
+      EMPTY_BODY_STATUSES.has(status) ||
+      options?.allowEmptyBody === true;
+    if (emptyAllowed && bodyText.trim().length === 0) {
+      return { ok: true, status, headers, data: undefined, attempts };
+    }
+    const parsed = parseJsonSafely(bodyText, options?.label);
+    if (parsed.ok) {
+      return { ok: true, status, headers, data: parsed.value, attempts };
+    }
+    error = parsed.error;
+  } else {
+    error = formatRedactedHttpError(status, bodyText, { secrets });
   }
-  const emptyAllowed =
-    method === "HEAD" ||
-    EMPTY_BODY_STATUSES.has(response.status) ||
-    options?.allowEmptyBody === true;
-  if (emptyAllowed && bodyText.trim().length === 0) {
-    return {
-      ok: true,
-      status: response.status,
-      headers: response.headers,
-      data: undefined,
-      attempts,
-    };
-  }
-  const parsed = parseJsonSafely(bodyText, options?.label);
-  if (!parsed.ok) {
-    return {
-      ok: false,
-      status: response.status,
-      headers: response.headers,
-      error: parsed.error,
-      bodyText: capRedactedBodyText(bodyText, options?.secrets),
-      attempts,
-    };
-  }
-  return {
-    ok: true,
-    status: response.status,
-    headers: response.headers,
-    data: parsed.value,
-    attempts,
-  };
+  const cappedBody = capRedactedBodyText(bodyText, secrets);
+  return { ok: false, status, headers, error, bodyText: cappedBody, attempts };
 }
 
 function resolveRetryDelayMs(
@@ -1105,27 +994,19 @@ async function runSingleFetchAttempt(
     );
     return { retry: false, result };
   } catch (error) {
-    const nonRetryable =
-      !hasMoreAttempts ||
-      isBodyLimitError(error) ||
-      isRedirectError(error) ||
-      isAbortOrTimeoutError(error, signal);
-    if (nonRetryable) {
-      return {
-        retry: false,
-        result: formatThrownFetchError(
-          error,
-          signal,
-          options?.secrets,
-          attempt,
-        ),
-      };
+    const retryable =
+      hasMoreAttempts &&
+      !isBodyLimitError(error) &&
+      !isRedirectError(error) &&
+      !isAbortOrTimeoutError(error, signal);
+    let delayMs = Number.POSITIVE_INFINITY;
+    if (retryable) {
+      delayMs = computeExponentialBackoffMs(
+        attempt,
+        prepared.baseBackoffMs,
+        prepared.maxBackoffMs,
+      );
     }
-    const delayMs = computeExponentialBackoffMs(
-      attempt,
-      prepared.baseBackoffMs,
-      prepared.maxBackoffMs,
-    );
     if (delayMs >= deadlineAtMs - Date.now()) {
       return {
         retry: false,
@@ -1153,12 +1034,7 @@ export async function fetchJson(
 ): Promise<FetchJsonResult> {
   const preparedResult = prepareFetchRequest(options);
   if (!preparedResult.ok) {
-    return {
-      ok: false,
-      status: 0,
-      error: preparedResult.error,
-      attempts: 0,
-    };
+    return { ok: false, status: 0, error: preparedResult.error, attempts: 0 };
   }
   const prepared = preparedResult.value;
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
@@ -1719,11 +1595,7 @@ export function resolveSameOriginUrl(
       `${label} points to an unexpected cross-origin destination.`,
     );
   }
-  const rawPath = candidateUrl.split(/[?#]/, 1)[0];
-  if (
-    ENCODED_TRAVERSAL_PATTERN.test(parsed.pathname) ||
-    ENCODED_TRAVERSAL_PATTERN.test(rawPath)
-  ) {
+  if (hasEncodedTraversal(parsed.pathname, candidateUrl.split(/[?#]/, 1)[0])) {
     throw new Error(`${label} contains encoded path traversal.`);
   }
   const basePath = base.pathname.replace(/\/+$/, "");

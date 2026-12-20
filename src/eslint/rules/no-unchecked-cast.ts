@@ -563,15 +563,11 @@ function castsUncheckedOnce(
 }
 
 function isModuleRequire(expression: unknown, loaders: Loaders): boolean {
-  if (
-    !hasNodeType(expression, "CallExpression") ||
-    !hasNodeType(expression.callee, "Identifier") ||
-    !Array.isArray(expression.arguments) ||
-    !loaders.isRequire(expression.callee)
-  ) {
-    return false;
-  }
-  return loadsCode(expression.arguments.at(0));
+  return (
+    hasNodeType(expression, "CallExpression") &&
+    hasNodeType(expression.callee, "Identifier") &&
+    isModuleLoad(expression, loaders)
+  );
 }
 
 function declaredByNode(declaration: ts.Declaration): boolean {
@@ -647,18 +643,10 @@ export const noUncheckedCastRule: Rule.RuleModule = {
           );
         }),
     };
-    const isImported: IsImported = (name) => {
-      const tsNode = esTreeNodeToTSNodeMap.get(name);
-      if (tsNode === undefined) {
-        return false;
-      }
-      const symbol = checker.getSymbolAtLocation(tsNode);
-      return (
-        symbol?.declarations?.some((declaration) =>
-          IMPORT_DECLARATION_KINDS.has(declaration.kind),
-        ) ?? false
+    const isImported: IsImported = (name) =>
+      declarationsOf(esTreeNodeToTSNodeMap.get(name)).some((declaration) =>
+        IMPORT_DECLARATION_KINDS.has(declaration.kind),
       );
-    };
 
     function check(node: unknown): void {
       if (

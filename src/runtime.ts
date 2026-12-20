@@ -10,16 +10,25 @@ export { RESERVED_OBJECT_KEYS } from "./json.js";
 /** Contract schema revision for @bitsentry/plugin-sdk 0.2.x and 0.3.x (omitted on descriptors means revision 1). */
 export const CURRENT_PLUGIN_CONTRACT_VERSION = 2;
 
+function actionResult(
+  ok: boolean,
+  status: number,
+  summary: string,
+  data: unknown,
+): DesktopPluginCodeActionHandlerResult {
+  if (data === undefined) {
+    return { ok, status, summary };
+  }
+  return { ok, status, summary, data };
+}
+
 /** Builds a successful plugin action handler result with ok: true. */
 export function pluginSuccess(
   summary: string,
   data?: unknown,
   status = 200,
 ): DesktopPluginCodeActionHandlerResult {
-  if (data === undefined) {
-    return { ok: true, status, summary };
-  }
-  return { ok: true, status, summary, data };
+  return actionResult(true, status, summary, data);
 }
 
 /** Builds a failed plugin action handler result with ok: false. */
@@ -28,10 +37,7 @@ export function pluginError(
   summary: string,
   data?: unknown,
 ): DesktopPluginCodeActionHandlerResult {
-  if (data === undefined) {
-    return { ok: false, status, summary };
-  }
-  return { ok: false, status, summary, data };
+  return actionResult(false, status, summary, data);
 }
 
 /** Optional properties for pluginField beyond key and label. */

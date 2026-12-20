@@ -39,3 +39,15 @@ export function isSourceLocation(value: unknown): value is {
     typeof end.column === "number"
   );
 }
+
+/** Returns the exported name an ImportSpecifier imports (identifier or string literal). */
+export function importedSpecifierName(node: unknown): string | undefined {
+  if (!hasNodeType(node, "ImportSpecifier") || !isAstRecord(node.imported)) {
+    return undefined;
+  }
+  const { imported } = node;
+  if (imported.type === "Identifier" && typeof imported.name === "string") {
+    return imported.name;
+  }
+  return typeof imported.value === "string" ? imported.value : undefined;
+}

@@ -1,34 +1,14 @@
 import type { Rule } from "eslint";
-import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
+import {
+  hasNodeType,
+  importedSpecifierName,
+  isAstRecord,
+  isSourceLocation,
+} from "./ast-guards.js";
 
-const LOG_METHODS = new Set([
-  "log",
-  "error",
-  "warn",
-  "debug",
-  "verbose",
-  "fatal",
-  "info",
-  "silly",
-]);
-
-function importedSpecifierName(
-  specifier: Record<string, unknown>,
-): string | undefined {
-  if (!isAstRecord(specifier.imported)) {
-    return undefined;
-  }
-  if (
-    specifier.imported.type === "Identifier" &&
-    typeof specifier.imported.name === "string"
-  ) {
-    return specifier.imported.name;
-  }
-  if (typeof specifier.imported.value === "string") {
-    return specifier.imported.value;
-  }
-  return undefined;
-}
+const LOG_METHODS = new Set(
+  "log error warn debug verbose fatal info silly".split(" "),
+);
 
 function localSpecifierName(
   specifier: Record<string, unknown>,
@@ -42,59 +22,32 @@ function localSpecifierName(
   return undefined;
 }
 
-function addNestLoggerImports(
+function addLoggingImports(
   statement: Record<string, unknown>,
   importedNames: Set<string>,
 ): boolean {
-  if (
-    !isAstRecord(statement.source) ||
-    statement.source.value !== "@nestjs/common" ||
-    !Array.isArray(statement.specifiers)
-  ) {
+  const source = isAstRecord(statement.source) ? statement.source.value : null;
+  if (typeof source !== "string" || !Array.isArray(statement.specifiers)) {
     return false;
   }
-  let found = false;
+  const isElectronLog =
+    source === "electron-log" || source.startsWith("electron-log/");
+  if (!isElectronLog && source !== "@nestjs/common") {
+    return false;
+  }
+  let found = isElectronLog;
   for (const specifier of statement.specifiers) {
+    const local = isAstRecord(specifier) ? localSpecifierName(specifier) : null;
     if (
-      !hasNodeType(specifier, "ImportSpecifier") ||
-      importedSpecifierName(specifier) !== "Logger"
+      typeof local !== "string" ||
+      (!isElectronLog && importedSpecifierName(specifier) !== "Logger")
     ) {
       continue;
     }
-    const local = localSpecifierName(specifier);
-    if (local !== undefined) {
-      importedNames.add(local);
-      found = true;
-    }
+    importedNames.add(local);
+    found = true;
   }
   return found;
-}
-
-function addElectronLogImports(
-  statement: Record<string, unknown>,
-  importedNames: Set<string>,
-): boolean {
-  if (
-    !isAstRecord(statement.source) ||
-    typeof statement.source.value !== "string" ||
-    !Array.isArray(statement.specifiers)
-  ) {
-    return false;
-  }
-  const source = statement.source.value;
-  if (source !== "electron-log" && !source.startsWith("electron-log/")) {
-    return false;
-  }
-  for (const specifier of statement.specifiers) {
-    if (!isAstRecord(specifier)) {
-      continue;
-    }
-    const local = localSpecifierName(specifier);
-    if (local !== undefined) {
-      importedNames.add(local);
-    }
-  }
-  return true;
 }
 
 function hasLoggingImports(
@@ -106,13 +59,10 @@ function hasLoggingImports(
   }
   let found = false;
   for (const statement of program.body) {
-    if (!hasNodeType(statement, "ImportDeclaration")) {
-      continue;
-    }
-    if (addNestLoggerImports(statement, importedNames)) {
-      found = true;
-    }
-    if (addElectronLogImports(statement, importedNames)) {
+    if (
+      hasNodeType(statement, "ImportDeclaration") &&
+      addLoggingImports(statement, importedNames)
+    ) {
       found = true;
     }
   }

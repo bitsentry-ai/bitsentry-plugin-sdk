@@ -15,13 +15,11 @@ export const noMultilineTernaryRule: Rule.RuleModule = {
   create(context) {
     return {
       ConditionalExpression(node: unknown) {
-        if (!hasNodeType(node, "ConditionalExpression")) {
-          return;
-        }
-        if (!isSourceLocation(node.loc)) {
-          return;
-        }
-        if (node.loc.start.line === node.loc.end.line) {
+        if (
+          !hasNodeType(node, "ConditionalExpression") ||
+          !isSourceLocation(node.loc) ||
+          node.loc.start.line === node.loc.end.line
+        ) {
           return;
         }
         context.report({ loc: node.loc, messageId: "multiline" });
