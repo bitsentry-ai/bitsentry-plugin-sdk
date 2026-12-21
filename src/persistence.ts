@@ -56,21 +56,20 @@ export function requirePluginPersistence(
   if (contract === undefined) {
     throw new PluginPersistenceError("upgrade_required");
   }
-  const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
+  const authKeys = credentialKeysOf(descriptor);
   if (contract.configFields.some((field) => authKeys.has(field.key))) {
     invalid();
   }
-  const actionIds = descriptor.actions.map((action) => action.id);
-  if (new Set(actionIds).size !== actionIds.length) {
+  const actions = new Map(
+    descriptor.actions.map((action) => [action.id, action]),
+  );
+  if (
+    actions.size !== descriptor.actions.length ||
+    contract.resources.some(
+      (resource) => actions.get(resource.readActionId)?.riskLevel !== "read",
+    )
+  ) {
     invalid();
-  }
-  for (const resource of contract.resources) {
-    const action = descriptor.actions.find(
-      (candidate) => candidate.id === resource.readActionId,
-    );
-    if (action?.riskLevel !== "read") {
-      invalid();
-    }
   }
   return contract;
 }
@@ -119,10 +118,8 @@ function assertFieldsMatch(
   contract: DesktopPluginPersistence,
   record: Record<string, unknown>,
 ): void {
-  const fields = new Map(
-    contract.configFields.map((field) => [field.key, field]),
-  );
-  if (Object.keys(record).some((key) => !fields.has(key))) {
+  const allowedKeys = new Set(contract.configFields.map((field) => field.key));
+  if (Object.keys(record).some((key) => !allowedKeys.has(key))) {
     invalid();
   }
   for (const field of contract.configFields) {

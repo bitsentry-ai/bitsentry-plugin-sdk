@@ -1,33 +1,23 @@
 import type { Rule } from "eslint";
 import {
   hasNodeType,
+  identifierName,
   importedSpecifierName,
   isAstRecord,
   isSourceLocation,
+  stringLiteralValue,
 } from "./ast-guards.js";
 
 const LOG_METHODS = new Set(
   "log error warn debug verbose fatal info silly".split(" "),
 );
 
-function localSpecifierName(
-  specifier: Record<string, unknown>,
-): string | undefined {
-  if (
-    isAstRecord(specifier.local) &&
-    typeof specifier.local.name === "string"
-  ) {
-    return specifier.local.name;
-  }
-  return undefined;
-}
-
 function addLoggingImports(
   statement: Record<string, unknown>,
   importedNames: Set<string>,
 ): boolean {
-  const source = isAstRecord(statement.source) ? statement.source.value : null;
-  if (typeof source !== "string" || !Array.isArray(statement.specifiers)) {
+  const source = stringLiteralValue(statement.source);
+  if (source === undefined || !Array.isArray(statement.specifiers)) {
     return false;
   }
   const isElectronLog =
@@ -37,9 +27,12 @@ function addLoggingImports(
   }
   let found = isElectronLog;
   for (const specifier of statement.specifiers) {
-    const local = isAstRecord(specifier) ? localSpecifierName(specifier) : null;
+    if (!isAstRecord(specifier)) {
+      continue;
+    }
+    const local = identifierName(specifier.local);
     if (
-      typeof local !== "string" ||
+      local === undefined ||
       (!isElectronLog && importedSpecifierName(specifier) !== "Logger")
     ) {
       continue;
@@ -70,14 +63,7 @@ function hasLoggingImports(
 }
 
 function memberName(member: Record<string, unknown>): string | undefined {
-  if (
-    member.computed === true ||
-    !hasNodeType(member.property, "Identifier") ||
-    typeof member.property.name !== "string"
-  ) {
-    return undefined;
-  }
-  return member.property.name;
+  return member.computed === true ? undefined : identifierName(member.property);
 }
 
 function isLoggerName(
@@ -103,26 +89,20 @@ function isLoggerObject(
     return isLoggerObject(node.expression, importedNames);
   }
   if (node.type === "NewExpression") {
-    return (
-      hasNodeType(node.callee, "Identifier") &&
-      typeof node.callee.name === "string" &&
-      importedNames.has(node.callee.name)
-    );
+    const calleeName = identifierName(node.callee);
+    return calleeName !== undefined && importedNames.has(calleeName);
   }
-  if (node.type === "Identifier" && typeof node.name === "string") {
-    return isLoggerName(node.name, importedNames);
+  const ident = identifierName(node);
+  if (ident !== undefined) {
+    return isLoggerName(ident, importedNames);
   }
   if (node.type === "MemberExpression") {
     const name = memberName(node);
     return name !== undefined && isLoggerName(name, importedNames);
   }
-  if (
-    node.type !== "CallExpression" ||
-    !hasNodeType(node.callee, "MemberExpression")
-  ) {
-    return false;
-  }
   return (
+    node.type === "CallExpression" &&
+    hasNodeType(node.callee, "MemberExpression") &&
     memberName(node.callee) === "scope" &&
     isLoggerObject(node.callee.object, importedNames)
   );
@@ -144,16 +124,15 @@ function isLoggingCall(
 }
 
 function isStaticStringConcatenation(node: unknown): boolean {
-  if (hasNodeType(node, "Literal")) {
-    return typeof node.value === "string";
+  if (stringLiteralValue(node) !== undefined) {
+    return true;
   }
   if (hasNodeType(node, "TemplateLiteral") && Array.isArray(node.expressions)) {
     return node.expressions.length === 0;
   }
-  if (!hasNodeType(node, "BinaryExpression") || node.operator !== "+") {
-    return false;
-  }
   return (
+    hasNodeType(node, "BinaryExpression") &&
+    node.operator === "+" &&
     isStaticStringConcatenation(node.left) &&
     isStaticStringConcatenation(node.right)
   );
@@ -163,16 +142,12 @@ function messageProperty(argument: Record<string, unknown>): unknown {
   if (!Array.isArray(argument.properties)) {
     return undefined;
   }
-  for (const property of argument.properties) {
-    if (
+  const prop: unknown = argument.properties.find(
+    (property) =>
       hasNodeType(property, "Property") &&
-      hasNodeType(property.key, "Identifier") &&
-      property.key.name === "message"
-    ) {
-      return property.value;
-    }
-  }
-  return undefined;
+      identifierName(property.key) === "message",
+  );
+  return isAstRecord(prop) ? prop.value : undefined;
 }
 
 function hasDynamicMessage(argument: unknown): boolean {
@@ -188,10 +163,11 @@ function hasDynamicMessage(argument: unknown): boolean {
   ) {
     return argument.expressions.length > 0;
   }
-  if (argument.type !== "BinaryExpression" || argument.operator !== "+") {
-    return false;
-  }
-  return !isStaticStringConcatenation(argument);
+  return (
+    argument.type === "BinaryExpression" &&
+    argument.operator === "+" &&
+    !isStaticStringConcatenation(argument)
+  );
 }
 
 /** Requires fixed log messages and separate data arguments for NestJS and electron-log calls. */

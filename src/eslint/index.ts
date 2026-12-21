@@ -44,16 +44,10 @@ const DEFAULT_TEST_FILES = [
   "**/{test,tests,__tests__}/**/*.{ts,mts,cts}",
 ];
 
-const FORBIDDEN_BROAD_IGNORES = new Set([
-  "*",
-  "**",
-  "**/*",
-  "**/*.ts",
-  "src",
-  "src/**",
-  "src/**/*",
-  "src/**/*.ts",
-]);
+const FORBIDDEN_BROAD_IGNORES = new Set(
+  "* ** **/* **/*.ts src src/** src/**/* src/**/*.ts".split(" "),
+);
+const RELAXED_SEVERITIES = new Set<unknown>(["off", "warn", 0, 1]);
 
 function errorRules(names: string): Linter.RulesRecord {
   return Object.fromEntries(
@@ -173,39 +167,22 @@ export type CreatePluginEslintConfigOptions = {
 };
 
 function isRelaxedRuleEntry(entry: Linter.RuleEntry | undefined): boolean {
-  if (entry === undefined) {
-    return false;
-  }
-  let severity: unknown = entry;
-  if (Array.isArray(entry)) {
-    severity = entry.at(0);
-  }
-  return (
-    severity === "off" ||
-    severity === "warn" ||
-    severity === 0 ||
-    severity === 1
-  );
+  return RELAXED_SEVERITIES.has(Array.isArray(entry) ? entry.at(0) : entry);
 }
 
 function assertStrictOptions(options: CreatePluginEslintConfigOptions): void {
-  if (options.ignores !== undefined) {
-    for (const pattern of options.ignores) {
-      const normalized = pattern.trim().replace(/^\.\//, "");
-      if (FORBIDDEN_BROAD_IGNORES.has(normalized)) {
-        throw new Error(
-          `Broad ignore pattern "${pattern}" is not allowed in createPluginEslintConfig.`,
-        );
-      }
+  for (const pattern of options.ignores ?? []) {
+    if (FORBIDDEN_BROAD_IGNORES.has(pattern.trim().replace(/^\.\//, ""))) {
+      throw new Error(
+        `Broad ignore pattern "${pattern}" is not allowed in createPluginEslintConfig.`,
+      );
     }
   }
-  if (options.extraRules !== undefined) {
-    for (const [ruleName, entry] of Object.entries(options.extraRules)) {
-      if (isRelaxedRuleEntry(entry)) {
-        throw new Error(
-          `Relaxing ESLint rule "${ruleName}" in extraRules is not allowed; all rules must remain errors.`,
-        );
-      }
+  for (const [ruleName, entry] of Object.entries(options.extraRules ?? {})) {
+    if (isRelaxedRuleEntry(entry)) {
+      throw new Error(
+        `Relaxing ESLint rule "${ruleName}" in extraRules is not allowed; all rules must remain errors.`,
+      );
     }
   }
 }

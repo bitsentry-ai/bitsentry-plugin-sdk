@@ -26,11 +26,12 @@ const ENCODED_TRAVERSAL_PATTERN = /%(?:2e|2f|5c)/i;
 const REDACTION_PATTERNS: readonly [RegExp, string][] = [
   [/(https?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, "$1$2:[REDACTED]@"],
   [/\b(Bearer|Basic|Token|Api-?Key)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
-  [/\bgh[pousr]_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
+  [
+    /\b(?:github_pat|gh[pousr])_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g,
+    "[REDACTED]",
+  ],
   [/\bsntrys?_[A-Za-z0-9._+/=-]{10,}(?![A-Za-z0-9._+/=-])/g, "[REDACTED]"],
-  [/\bph[cx]_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
-  [/\bol_api_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
+  [/\b(?:ph[cx]|ol_api)_[A-Za-z0-9_]{10,}(?![A-Za-z0-9_])/g, "[REDACTED]"],
   [
     /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9._+/=-])/g,
     "[REDACTED]",
@@ -48,6 +49,47 @@ const REDACTION_PATTERNS: readonly [RegExp, string][] = [
     "$1[REDACTED]",
   ],
 ];
+
+const noop = (): void => undefined;
+
+function normalizePathname(pathname: string): string {
+  return pathname.replace(/\/+$/, "") || "/";
+}
+
+function isWithinPathPrefix(
+  candidatePath: string,
+  prefixPath: string,
+): boolean {
+  return (
+    prefixPath === "/" ||
+    candidatePath === prefixPath ||
+    candidatePath.startsWith(`${prefixPath}/`)
+  );
+}
+
+function splitCsv(raw: string): string[] {
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+async function cancelBody(
+  body: ReadableStream<Uint8Array> | null,
+): Promise<void> {
+  await body?.cancel().catch(noop);
+}
+
+function errorName(value: unknown): string | undefined {
+  if (value instanceof DOMException || value instanceof Error) {
+    return value.name;
+  }
+  return undefined;
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback;
+}
 
 /** Error thrown when an HTTP response body exceeds the configured byte limit. */
 export class PluginHttpBodyLimitError extends Error {
@@ -86,10 +128,7 @@ function hasEncodedTraversal(pathname: string, rawPath: string): boolean {
 }
 
 function clampTimeoutMs(ms: number): number {
-  if (ms <= 0) {
-    return 0;
-  }
-  return Math.min(MAX_TIMEOUT_MS, Math.ceil(ms));
+  return ms <= 0 ? 0 : Math.min(MAX_TIMEOUT_MS, Math.ceil(ms));
 }
 
 function computeRemainingMs(
@@ -122,10 +161,9 @@ export function deadlineSignal(
   operation?: DesktopPluginOperationContext,
   defaultTimeoutMs?: number,
 ): DeadlineSignalResult {
-  const cleanup = (): void => undefined;
   const parentSignal = operation?.signal;
   if (parentSignal?.aborted === true) {
-    return { signal: parentSignal, remainingMs: 0, cleanup };
+    return { signal: parentSignal, remainingMs: 0, cleanup: noop };
   }
   const remainingMs = computeRemainingMs(operation, defaultTimeoutMs);
   if (remainingMs <= 0) {
@@ -133,13 +171,13 @@ export function deadlineSignal(
       "Operation deadline exceeded.",
       "TimeoutError",
     );
-    return { signal: AbortSignal.abort(reason), remainingMs: 0, cleanup };
+    return { signal: AbortSignal.abort(reason), remainingMs: 0, cleanup: noop };
   }
   let signal = AbortSignal.timeout(remainingMs);
   if (parentSignal !== undefined) {
     signal = AbortSignal.any([parentSignal, signal]);
   }
-  return { signal, remainingMs, cleanup };
+  return { signal, remainingMs, cleanup: noop };
 }
 
 type ParsedAllowedEntry = {
@@ -147,6 +185,12 @@ type ParsedAllowedEntry = {
   pathname: string;
   normalized: string;
 };
+
+function toAllowedEntry(url: URL, preservePath: boolean): ParsedAllowedEntry {
+  const pathname = preservePath ? normalizePathname(url.pathname) : "/";
+  const normalized = pathname === "/" ? url.origin : `${url.origin}${pathname}`;
+  return { origin: url.origin, pathname, normalized };
+}
 
 function parseAllowedEntry(rawEntry: string): ParsedAllowedEntry {
   const safeDisplay = sanitizeUrlForError(rawEntry);
@@ -164,10 +208,7 @@ function parseAllowedEntry(rawEntry: string): ParsedAllowedEntry {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error("Allowed base URL cannot contain embedded credentials.");
   }
-  const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-  const normalized =
-    pathname === "/" ? parsed.origin : `${parsed.origin}${pathname}`;
-  return { origin: parsed.origin, pathname, normalized };
+  return toAllowedEntry(parsed, true);
 }
 
 /**
@@ -179,13 +220,7 @@ export function parseAllowedBaseUrls(
   envValue: string | undefined,
   defaults: readonly string[] = [],
 ): string[] {
-  let rawItems: string[] = [];
-  if (envValue !== undefined) {
-    rawItems = envValue
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-  }
+  const rawItems = envValue === undefined ? [] : splitCsv(envValue);
   const source = rawItems.length > 0 ? rawItems : defaults;
   return [...new Set(source.map((item) => parseAllowedEntry(item).normalized))];
 }
@@ -205,15 +240,9 @@ function matchesAllowedEntry(
   candidatePath: string,
   entry: ParsedAllowedEntry,
 ): boolean {
-  if (candidateOrigin !== entry.origin) {
-    return false;
-  }
-  if (entry.pathname === "/") {
-    return true;
-  }
   return (
-    candidatePath === entry.pathname ||
-    candidatePath.startsWith(`${entry.pathname}/`)
+    candidateOrigin === entry.origin &&
+    isWithinPathPrefix(candidatePath, entry.pathname)
   );
 }
 
@@ -221,13 +250,9 @@ function assertValidProtocol(protocol: string, allowHttp: boolean): void {
   if (protocol === "https:" || (allowHttp && protocol === "http:")) {
     return;
   }
-  if (allowHttp) {
-    throw new Error(
-      `Base URL protocol "${protocol}" is not allowed; use https: or http:.`,
-    );
-  }
+  const expected = allowHttp ? "https: or http:" : "https:";
   throw new Error(
-    `Base URL protocol "${protocol}" is not allowed; use https:.`,
+    `Base URL protocol "${protocol}" is not allowed; use ${expected}.`,
   );
 }
 
@@ -238,14 +263,13 @@ function assertAllowedBaseUrl(
   if (allowedOrigins === undefined) {
     return;
   }
-  const entries = allowedOrigins.map((item) => parseAllowedEntry(item));
+  const entries = allowedOrigins.map(parseAllowedEntry);
   const matched = entries.some((entry) =>
     matchesAllowedEntry(parsed.origin, parsed.pathname, entry),
   );
   if (!matched) {
-    const suffix = parsed.pathname === "/" ? "" : parsed.pathname;
     throw new Error(
-      `Base URL "${parsed.origin}${suffix}" is not in the allowed origins list.`,
+      `Base URL "${formatNormalizedBaseUrl(parsed)}" is not in the allowed origins list.`,
     );
   }
 }
@@ -292,25 +316,20 @@ export function validateBaseUrl(
     throw new Error("Base URL must not contain encoded path traversal.");
   }
 
-  if (options?.preservePath === true) {
-    parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-  } else {
-    parsed.pathname = "/";
-  }
+  parsed.pathname =
+    options?.preservePath === true ? normalizePathname(parsed.pathname) : "/";
 
   assertAllowedBaseUrl(parsed, options?.allowedOrigins);
   return parsed;
 }
 
-function checkContentLengthHeader(response: Response, maxBytes: number): void {
-  const header = response.headers.get("content-length");
-  if (header === null || !/^\d+$/.test(header.trim())) {
-    return;
-  }
-  const declared = Number.parseInt(header.trim(), 10);
-  if (declared > maxBytes) {
-    throw new PluginHttpBodyLimitError(maxBytes);
-  }
+function exceedsContentLength(response: Response, maxBytes: number): boolean {
+  const trimmed = response.headers.get("content-length")?.trim();
+  return (
+    trimmed !== undefined &&
+    /^\d+$/.test(trimmed) &&
+    Number.parseInt(trimmed, 10) > maxBytes
+  );
 }
 
 async function readChunkWithSignal(
@@ -327,7 +346,7 @@ async function readChunkWithSignal(
     (resolve, reject) => {
       const onAbort = (): void => {
         const error = toAbortError(signal);
-        void reader.cancel(error).catch(() => undefined);
+        void reader.cancel(error).catch(noop);
         reject(error);
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -360,17 +379,13 @@ export async function readBoundedText(
     throw new RangeError("maxBytes must be a non-negative integer.");
   }
   if (signal?.aborted === true) {
-    await response.body?.cancel().catch(() => undefined);
+    await cancelBody(response.body);
     throw toAbortError(signal);
   }
-
-  try {
-    checkContentLengthHeader(response, maxBytes);
-  } catch (error) {
-    await response.body?.cancel().catch(() => undefined);
-    throw error;
+  if (exceedsContentLength(response, maxBytes)) {
+    await cancelBody(response.body);
+    throw new PluginHttpBodyLimitError(maxBytes);
   }
-
   if (response.body === null) {
     return "";
   }
@@ -388,7 +403,7 @@ export async function readBoundedText(
     ) {
       totalBytes += next.value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        await reader.cancel().catch(noop);
         throw new PluginHttpBodyLimitError(maxBytes);
       }
       chunks.push(decoder.decode(next.value, { stream: true }));
@@ -414,24 +429,16 @@ export function parseJsonSafely(
 ): SafeJsonParseResult {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
-    return {
-      ok: false,
-      error: `${label} body was empty; expected JSON.`,
-    };
+    return { ok: false, error: `${label} body was empty; expected JSON.` };
   }
   try {
     const value: unknown = JSON.parse(trimmed);
     return { ok: true, value };
   } catch {
-    if (/^<!doctype\s+html\b|^<html\b|^<[a-z!/]/i.test(trimmed)) {
-      return {
-        ok: false,
-        error: `${label} returned HTML instead of JSON.`,
-      };
-    }
+    const isHtml = /^<!doctype\s+html\b|^<html\b|^<[a-z!/]/i.test(trimmed);
     return {
       ok: false,
-      error: `${label} returned invalid JSON.`,
+      error: `${label} returned ${isHtml ? "HTML instead of" : "invalid"} JSON.`,
     };
   }
 }
@@ -449,8 +456,7 @@ export function parseRetryAfterMs(
     return undefined;
   }
   if (/^\d+$/.test(trimmed)) {
-    const seconds = Number.parseInt(trimmed, 10);
-    return Math.min(maxMs, seconds * 1000);
+    return Math.min(maxMs, Number.parseInt(trimmed, 10) * 1000);
   }
   if (!Number.isNaN(Number(trimmed))) {
     return undefined;
@@ -459,8 +465,7 @@ export function parseRetryAfterMs(
   if (!Number.isFinite(parsedDate)) {
     return undefined;
   }
-  const deltaMs = Math.max(0, parsedDate - Date.now());
-  return Math.min(maxMs, deltaMs);
+  return Math.min(maxMs, Math.max(0, parsedDate - Date.now()));
 }
 
 function escapeRegExp(text: string): string {
@@ -471,6 +476,9 @@ function replacePercentEncodedCaseInsensitive(
   text: string,
   encoded: string,
 ): string {
+  if (!encoded.includes("%")) {
+    return text.replaceAll(encoded, "[REDACTED]");
+  }
   const pattern = escapeRegExp(encoded).replace(
     /%([0-9A-Fa-f]{2})/g,
     (_match, hex: string) => `%(?:${hex.toLowerCase()}|${hex.toUpperCase()})`,
@@ -480,18 +488,21 @@ function replacePercentEncodedCaseInsensitive(
 
 function redactSingleSecret(text: string, secret: string): string {
   const jsonEscaped = JSON.stringify(secret).slice(1, -1);
-  const literalForms = [secret, jsonEscaped, jsonEscaped.replace(/\//g, "\\/")];
   let redacted = text;
-  for (const form of new Set(literalForms)) {
-    redacted = redacted.split(form).join("[REDACTED]");
+  for (const form of new Set([
+    secret,
+    jsonEscaped,
+    jsonEscaped.replaceAll("/", "\\/"),
+  ])) {
+    redacted = redacted.replaceAll(form, "[REDACTED]");
   }
   const encoded = encodeURIComponent(secret);
-  const percentForms = [
+  const percentForms = new Set([
     encoded,
-    encoded.replace(/%20/g, "+"),
+    encoded.replaceAll("%20", "+"),
     new URLSearchParams([["k", secret]]).toString().slice(2),
-  ];
-  for (const form of new Set(percentForms)) {
+  ]);
+  for (const form of percentForms) {
     if (form !== secret) {
       redacted = replacePercentEncodedCaseInsensitive(redacted, form);
     }
@@ -503,6 +514,9 @@ function redactRawText(
   text: string,
   secrets: readonly string[] | undefined,
 ): string {
+  if (text.length === 0) {
+    return "";
+  }
   let redacted = text;
   if (secrets !== undefined && secrets.length > 0) {
     const uniqueSorted = [...new Set(secrets)]
@@ -582,16 +596,13 @@ export function formatRedactedHttpError(
   bodyText: string,
   options?: FormatRedactedHttpErrorOptions,
 ): string {
-  const maxBodyChars = options?.maxBodyChars ?? DEFAULT_MAX_ERROR_BODY_CHARS;
   const collapsed = redactText(bodyText, {
     secrets: options?.secrets,
     collapseWhitespace: true,
-    maxChars: maxBodyChars,
+    maxChars: options?.maxBodyChars ?? DEFAULT_MAX_ERROR_BODY_CHARS,
   });
-  if (collapsed.length === 0) {
-    return `HTTP ${String(status)}`;
-  }
-  return `HTTP ${String(status)}: ${collapsed}`;
+  const suffix = collapsed.length === 0 ? "" : `: ${collapsed}`;
+  return `HTTP ${String(status)}${suffix}`;
 }
 
 /** Options for fetchJson. */
@@ -639,19 +650,12 @@ export type FetchJsonResult =
     };
 
 function isAbortOrTimeoutError(error: unknown, signal: AbortSignal): boolean {
-  return (
-    signal.aborted ||
-    ((error instanceof DOMException || error instanceof Error) &&
-      (error.name === "AbortError" || error.name === "TimeoutError"))
-  );
+  const name = errorName(error);
+  return signal.aborted || name === "AbortError" || name === "TimeoutError";
 }
 
 function isTimeoutReason(error: unknown, signal: AbortSignal): boolean {
-  const reason: unknown = signal.aborted ? signal.reason : error;
-  return (
-    (reason instanceof DOMException || reason instanceof Error) &&
-    reason.name === "TimeoutError"
-  );
+  return errorName(signal.aborted ? signal.reason : error) === "TimeoutError";
 }
 
 function isRedirectMessage(text: string): boolean {
@@ -672,20 +676,29 @@ function causeMessage(error: Error): string | undefined {
 }
 
 function isRedirectError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
   return (
-    isRedirectMessage(error.message) ||
-    isRedirectMessage(causeMessage(error) ?? "")
+    error instanceof Error &&
+    (isRedirectMessage(error.message) ||
+      isRedirectMessage(causeMessage(error) ?? ""))
   );
 }
 
 function isBodyLimitError(error: unknown): boolean {
-  if (error instanceof PluginHttpBodyLimitError) {
-    return true;
+  return (
+    error instanceof PluginHttpBodyLimitError ||
+    errorName(error) === "PluginHttpBodyLimitError"
+  );
+}
+
+function fetchFailure(
+  error: string,
+  attempts: number,
+  timedOut?: boolean,
+): FetchJsonResult {
+  if (timedOut === undefined) {
+    return { ok: false, status: 0, error, attempts };
   }
-  return error instanceof Error && error.name === "PluginHttpBodyLimitError";
+  return { ok: false, status: 0, error, attempts, timedOut };
 }
 
 function computeExponentialBackoffMs(
@@ -711,34 +724,29 @@ type PreparedFetchRequest = {
 };
 
 function validateNumericFetchOptions(
-  options: FetchJsonOptions | undefined,
-):
-  | { ok: true; maxBytes: number; baseBackoffMs: number; maxBackoffMs: number }
-  | { ok: false; error: string } {
-  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
+  maxBytes: number,
+  baseBackoffMs: number,
+  maxBackoffMs: number,
+  timeoutMs: number | undefined,
+): string | undefined {
   if (!Number.isInteger(maxBytes) || maxBytes < 0) {
-    return { ok: false, error: "maxBytes must be a non-negative integer." };
+    return "maxBytes must be a non-negative integer.";
   }
-  const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
-  const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   for (const [name, value] of [
     ["baseBackoffMs", baseBackoffMs],
     ["maxBackoffMs", maxBackoffMs],
   ] as const) {
     if (!Number.isFinite(value) || value < 0) {
-      return {
-        ok: false,
-        error: `${name} must be a finite non-negative number.`,
-      };
+      return `${name} must be a finite non-negative number.`;
     }
   }
   if (
-    options?.timeoutMs !== undefined &&
-    (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)
+    timeoutMs !== undefined &&
+    (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
   ) {
-    return { ok: false, error: "timeoutMs must be a positive finite number." };
+    return "timeoutMs must be a positive finite number.";
   }
-  return { ok: true, maxBytes, baseBackoffMs, maxBackoffMs };
+  return undefined;
 }
 
 function prepareHeadersAndBody(
@@ -758,8 +766,7 @@ function prepareHeadersAndBody(
   try {
     headers = new Headers(options?.headers);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Invalid headers.";
-    return { ok: false, error: message };
+    return { ok: false, error: errorMessage(error, "Invalid headers.") };
   }
   if (!headers.has("accept")) {
     headers.set("accept", "application/json");
@@ -773,10 +780,10 @@ function prepareHeadersAndBody(
     try {
       body = JSON.stringify(options.jsonBody);
     } catch (error) {
-      if (error instanceof Error) {
-        return { ok: false, error: error.message };
-      }
-      return { ok: false, error: "Failed to serialize jsonBody." };
+      return {
+        ok: false,
+        error: errorMessage(error, "Failed to serialize jsonBody."),
+      };
     }
   }
   return { ok: true, headers, body };
@@ -785,9 +792,17 @@ function prepareHeadersAndBody(
 function prepareFetchRequest(
   options: FetchJsonOptions | undefined,
 ): { ok: true; value: PreparedFetchRequest } | { ok: false; error: string } {
-  const numeric = validateNumericFetchOptions(options);
-  if (!numeric.ok) {
-    return numeric;
+  const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const baseBackoffMs = options?.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+  const maxBackoffMs = options?.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const numericError = validateNumericFetchOptions(
+    maxBytes,
+    baseBackoffMs,
+    maxBackoffMs,
+    options?.timeoutMs,
+  );
+  if (numericError !== undefined) {
+    return { ok: false, error: numericError };
   }
   const payload = prepareHeadersAndBody(options);
   if (!payload.ok) {
@@ -795,9 +810,8 @@ function prepareFetchRequest(
   }
 
   const method = (options?.method ?? "GET").toUpperCase();
-  const isReplayableBody = !(payload.body instanceof ReadableStream);
   const canRetry =
-    isReplayableBody &&
+    !(payload.body instanceof ReadableStream) &&
     (options?.idempotent === true || method === "GET" || method === "HEAD");
   let maxRetries = 0;
   if (canRetry) {
@@ -817,9 +831,9 @@ function prepareFetchRequest(
       headers: payload.headers,
       body: payload.body,
       maxAttempts: 1 + maxRetries,
-      maxBytes: numeric.maxBytes,
-      baseBackoffMs: numeric.baseBackoffMs,
-      maxBackoffMs: numeric.maxBackoffMs,
+      maxBytes,
+      baseBackoffMs,
+      maxBackoffMs,
     },
   };
 }
@@ -847,20 +861,18 @@ function formatThrownFetchError(
   attempts: number,
 ): FetchJsonResult {
   if (isBodyLimitError(error)) {
-    const message =
-      error instanceof Error ? error.message : "Response body exceeded limit.";
-    return { ok: false, status: 0, error: message, attempts };
+    return fetchFailure(
+      errorMessage(error, "Response body exceeded limit."),
+      attempts,
+    );
   }
   if (isRedirectError(error)) {
-    return { ok: false, status: 0, error: REDIRECT_ERROR, attempts };
+    return fetchFailure(REDIRECT_ERROR, attempts);
   }
   if (isAbortOrTimeoutError(error, signal)) {
     const timedOut = isTimeoutReason(error, signal);
-    let message = "HTTP request was cancelled.";
-    if (timedOut) {
-      message = "HTTP request timed out.";
-    }
-    return { ok: false, status: 0, error: message, attempts, timedOut };
+    const kind = timedOut ? "timed out" : "was cancelled";
+    return fetchFailure(`HTTP request ${kind}.`, attempts, timedOut);
   }
   let rawMessage = "Network request failed.";
   if (error instanceof Error) {
@@ -870,22 +882,7 @@ function formatThrownFetchError(
       rawMessage = `${rawMessage} (${causeDetail})`;
     }
   }
-  return {
-    ok: false,
-    status: 0,
-    error: redactRawText(rawMessage, secrets),
-    attempts,
-  };
-}
-
-function capRedactedBodyText(
-  bodyText: string,
-  secrets: readonly string[] | undefined,
-): string {
-  return redactText(bodyText, {
-    secrets,
-    maxChars: MAX_RETURNED_BODY_TEXT_CHARS,
-  });
+  return fetchFailure(redactRawText(rawMessage, secrets), attempts);
 }
 
 async function handleResponse(
@@ -900,8 +897,8 @@ async function handleResponse(
     response.type === "opaqueredirect" ||
     (response.status >= 300 && response.status < 400)
   ) {
-    await response.body?.cancel().catch(() => undefined);
-    return { ok: false, status: 0, error: REDIRECT_ERROR, attempts };
+    await cancelBody(response.body);
+    return fetchFailure(REDIRECT_ERROR, attempts);
   }
   const bodyText = await readBoundedText(response, maxBytes, signal);
   const { status, headers } = response;
@@ -923,8 +920,17 @@ async function handleResponse(
   } else {
     error = formatRedactedHttpError(status, bodyText, { secrets });
   }
-  const cappedBody = capRedactedBodyText(bodyText, secrets);
-  return { ok: false, status, headers, error, bodyText: cappedBody, attempts };
+  return {
+    ok: false,
+    status,
+    headers,
+    error,
+    bodyText: redactText(bodyText, {
+      secrets,
+      maxChars: MAX_RETURNED_BODY_TEXT_CHARS,
+    }),
+    attempts,
+  };
 }
 
 function resolveRetryDelayMs(
@@ -933,10 +939,7 @@ function resolveRetryDelayMs(
   prepared: PreparedFetchRequest,
   deadlineAtMs: number,
 ): number | undefined {
-  const retryAfter = parseRetryAfterMs(
-    response.headers.get("retry-after"),
-    DEFAULT_MAX_RETRY_AFTER_MS,
-  );
+  const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
   const delayMs =
     retryAfter ??
     computeExponentialBackoffMs(
@@ -944,8 +947,7 @@ function resolveRetryDelayMs(
       prepared.baseBackoffMs,
       prepared.maxBackoffMs,
     );
-  const remainingBudgetMs = deadlineAtMs - Date.now();
-  if (delayMs > prepared.maxBackoffMs || delayMs >= remainingBudgetMs) {
+  if (delayMs > prepared.maxBackoffMs || delayMs >= deadlineAtMs - Date.now()) {
     return undefined;
   }
   return delayMs;
@@ -964,10 +966,14 @@ async function runSingleFetchAttempt(
   deadlineAtMs: number,
 ): Promise<FetchAttemptOutcome> {
   const hasMoreAttempts = attempt < prepared.maxAttempts;
+  let headers = prepared.headers;
+  if (hasMoreAttempts) {
+    headers = new Headers(prepared.headers);
+  }
   try {
     const response = await fetchFn(url, {
       method: prepared.method,
-      headers: new Headers(prepared.headers),
+      headers,
       body: prepared.body,
       redirect: "error",
       signal,
@@ -980,7 +986,7 @@ async function runSingleFetchAttempt(
         deadlineAtMs,
       );
       if (delayMs !== undefined) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelBody(response.body);
         return { retry: true, delayMs };
       }
     }
@@ -999,26 +1005,20 @@ async function runSingleFetchAttempt(
       !isBodyLimitError(error) &&
       !isRedirectError(error) &&
       !isAbortOrTimeoutError(error, signal);
-    let delayMs = Number.POSITIVE_INFINITY;
     if (retryable) {
-      delayMs = computeExponentialBackoffMs(
+      const delayMs = computeExponentialBackoffMs(
         attempt,
         prepared.baseBackoffMs,
         prepared.maxBackoffMs,
       );
+      if (delayMs < deadlineAtMs - Date.now()) {
+        return { retry: true, delayMs };
+      }
     }
-    if (delayMs >= deadlineAtMs - Date.now()) {
-      return {
-        retry: false,
-        result: formatThrownFetchError(
-          error,
-          signal,
-          options?.secrets,
-          attempt,
-        ),
-      };
-    }
-    return { retry: true, delayMs };
+    return {
+      retry: false,
+      result: formatThrownFetchError(error, signal, options?.secrets, attempt),
+    };
   }
 }
 
@@ -1034,7 +1034,7 @@ export async function fetchJson(
 ): Promise<FetchJsonResult> {
   const preparedResult = prepareFetchRequest(options);
   if (!preparedResult.ok) {
-    return { ok: false, status: 0, error: preparedResult.error, attempts: 0 };
+    return fetchFailure(preparedResult.error, 0);
   }
   const prepared = preparedResult.value;
   const fetchFn = options?.fetchFn ?? globalThis.fetch;
@@ -1068,12 +1068,10 @@ export async function fetchJson(
         );
       }
     }
-    return {
-      ok: false,
-      status: 0,
-      error: "HTTP request failed after all retry attempts.",
-      attempts: prepared.maxAttempts,
-    };
+    return fetchFailure(
+      "HTTP request failed after all retry attempts.",
+      prepared.maxAttempts,
+    );
   } finally {
     deadline.cleanup();
   }
@@ -1147,14 +1145,10 @@ export type ResolveAllowedBaseUrlOptions = {
   fieldName?: string;
 };
 
-type RawEnvAllowlist = {
+function readRawEnvAllowlistEntries(envVars: readonly string[] | undefined): {
   entries: string[];
   hasNonEmptyEnv: boolean;
-};
-
-function readRawEnvAllowlistEntries(
-  envVars: readonly string[] | undefined,
-): RawEnvAllowlist {
+} {
   if (envVars === undefined || typeof process === "undefined") {
     return { entries: [], hasNonEmptyEnv: false };
   }
@@ -1168,34 +1162,20 @@ function readRawEnvAllowlistEntries(
     if (raw.trim().length > 0) {
       hasNonEmptyEnv = true;
     }
-    for (const part of raw.split(",")) {
-      const trimmed = part.trim();
-      if (trimmed.length > 0) {
-        entries.push(trimmed);
-      }
-    }
+    entries.push(...splitCsv(raw));
   }
   return { entries, hasNonEmptyEnv };
-}
-
-function normalizeAllowedPaths(
-  paths: readonly string[] | undefined,
-): string[] | undefined {
-  if (paths === undefined) {
-    return undefined;
-  }
-  return paths.map((entry) => entry.replace(/\/+$/, "") || "/");
 }
 
 function parseAllowlistUrl(
   candidate: string,
   safeEntry: string,
-  options: ResolveAllowedBaseUrlOptions,
+  allowHttp: boolean,
   envHint: string,
 ): URL {
-  let rawParsed: URL;
+  let parsed: URL;
   try {
-    rawParsed = new URL(candidate);
+    parsed = new URL(candidate);
   } catch (cause) {
     throw new Error(
       `${envHint} contains an invalid allowed base URL "${safeEntry}".`,
@@ -1203,23 +1183,31 @@ function parseAllowlistUrl(
     );
   }
   if (
-    rawParsed.protocol !== "https:" &&
-    !(options.allowHttp === true && rawParsed.protocol === "http:")
+    parsed.protocol !== "https:" &&
+    !(allowHttp && parsed.protocol === "http:")
   ) {
-    const expected = options.allowHttp === true ? "https: or http:" : "https:";
+    const expected = allowHttp ? "https: or http:" : "https:";
     throw new Error(`${envHint} entry "${safeEntry}" must use ${expected}.`);
   }
-  try {
-    return validateBaseUrl(candidate, {
-      allowHttp: options.allowHttp === true,
-      preservePath: true,
-    });
-  } catch (cause) {
+  const rawPath = candidate
+    .trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
+  let detail: string | undefined;
+  if (candidate.includes("?") || candidate.includes("#")) {
+    detail = "Base URL must not include a query string or fragment.";
+  } else if (parsed.username !== "" || parsed.password !== "") {
+    detail = "Base URL must not contain embedded credentials.";
+  } else if (hasEncodedTraversal(parsed.pathname, rawPath)) {
+    detail = "Base URL must not contain encoded path traversal.";
+  }
+  if (detail !== undefined) {
     throw new Error(
       `${envHint} contains an invalid allowed base URL "${safeEntry}".`,
-      { cause },
+      { cause: new Error(detail) },
     );
   }
+  parsed.pathname = normalizePathname(parsed.pathname);
+  return parsed;
 }
 
 function validateAllowlistEntry(
@@ -1227,7 +1215,7 @@ function validateAllowlistEntry(
   options: ResolveAllowedBaseUrlOptions,
   envHint: string,
   allowedPaths: readonly string[] | undefined,
-): string | undefined {
+): ParsedAllowedEntry | undefined {
   let candidate = rawEntry;
   if (options.allowBareEnvHosts === true && !rawEntry.includes("://")) {
     candidate = `https://${rawEntry}`;
@@ -1235,7 +1223,12 @@ function validateAllowlistEntry(
   const safeEntry = sanitizeUrlForError(rawEntry);
   let parsed: URL;
   try {
-    parsed = parseAllowlistUrl(candidate, safeEntry, options, envHint);
+    parsed = parseAllowlistUrl(
+      candidate,
+      safeEntry,
+      options.allowHttp === true,
+      envHint,
+    );
   } catch (cause) {
     if (options.ignoreInvalidEnvEntries === true) {
       return undefined;
@@ -1250,65 +1243,20 @@ function validateAllowlistEntry(
       `${envHint} entry "${safeEntry}" has unsupported path "${parsed.pathname}"; use ${allowedPaths.join(" or ")}.`,
     );
   }
-  if (options.preservePath === false) {
-    return parsed.origin;
-  }
-  return formatNormalizedBaseUrl(parsed);
+  return toAllowedEntry(parsed, options.preservePath !== false);
 }
 
-function normalizeBuiltins(options: ResolveAllowedBaseUrlOptions): string[] {
-  const allowHttp = options.allowHttp === true;
-  const preservePath = options.preservePath !== false;
-  return [
-    ...new Set(
-      (options.builtinOrigins ?? []).map((entry) =>
-        formatNormalizedBaseUrl(
-          validateBaseUrl(entry, { allowHttp, preservePath }),
-        ),
-      ),
-    ),
-  ];
-}
-
-function collectEnvAllowedUrls(
-  options: ResolveAllowedBaseUrlOptions,
-  envHint: string,
-  allowedPaths: readonly string[] | undefined,
-): { entries: string[]; hasNonEmptyEnv: boolean } {
-  const raw = readRawEnvAllowlistEntries(options.envVars);
-  const allowed = new Set<string>();
-  for (const rawEntry of raw.entries) {
-    const normalized = validateAllowlistEntry(
-      rawEntry,
-      options,
-      envHint,
-      allowedPaths,
-    );
-    if (normalized !== undefined) {
-      allowed.add(normalized);
-    }
-  }
-  return { entries: [...allowed], hasNonEmptyEnv: raw.hasNonEmptyEnv };
-}
-
-function isUrlPermitted(
-  normalized: string,
-  allowed: readonly string[],
-  options: ResolveAllowedBaseUrlOptions,
+function isEntryPermitted(
+  candidate: ParsedAllowedEntry,
+  entries: readonly ParsedAllowedEntry[],
+  exactMatch: boolean,
 ): boolean {
-  if (options.exactMatch === true) {
-    return allowed.includes(normalized);
+  if (exactMatch) {
+    return entries.some((entry) => entry.normalized === candidate.normalized);
   }
-  try {
-    validateBaseUrl(normalized, {
-      allowedOrigins: allowed,
-      allowHttp: options.allowHttp === true,
-      preservePath: options.preservePath !== false,
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return entries.some((entry) =>
+    matchesAllowedEntry(candidate.origin, candidate.pathname, entry),
+  );
 }
 
 function formatNotAllowedMessage(
@@ -1318,12 +1266,11 @@ function formatNotAllowedMessage(
   envHint: string | undefined,
 ): string {
   const pathPart = parsed.pathname === "/" ? "" : parsed.pathname;
-  const displayTarget = `${parsed.host.toLowerCase()}${pathPart}`;
   const listName =
     preservePath === false ? "allowed origins list" : "allowlist";
   const envSentence =
     envHint === undefined ? "" : ` Set ${envHint} to allow this host.`;
-  return `${service} base URL "${displayTarget}" is not in the ${listName}.${envSentence}`;
+  return `${service} base URL "${parsed.host.toLowerCase()}${pathPart}" is not in the ${listName}.${envSentence}`;
 }
 
 /**
@@ -1340,41 +1287,56 @@ export function resolveAllowedBaseUrl(
     throw new Error(`${options.fieldName ?? "baseUrl"} is required.`);
   }
   const allowHttp = options.allowHttp === true;
+  const preservePath = options.preservePath !== false;
+  const exactMatch = options.exactMatch === true;
   const parsed = validateBaseUrl(raw, { allowHttp, preservePath: true });
-  const allowedPaths = normalizeAllowedPaths(options.allowedPaths);
+  const allowedPaths = options.allowedPaths?.map(normalizePathname);
   if (allowedPaths !== undefined && !allowedPaths.includes(parsed.pathname)) {
     throw new Error(
       `${service} base URL path "${parsed.pathname}" is not supported; use ${allowedPaths.join(" or ")}.`,
     );
   }
-  let normalized = formatNormalizedBaseUrl(parsed);
-  if (options.preservePath === false) {
-    normalized = parsed.origin;
-  }
-  const builtins = normalizeBuiltins(options);
-  if (builtins.length > 0 && isUrlPermitted(normalized, builtins, options)) {
-    return normalized;
+  const candidate = toAllowedEntry(parsed, preservePath);
+  const builtins = (options.builtinOrigins ?? []).map((entry) =>
+    toAllowedEntry(
+      validateBaseUrl(entry, { allowHttp, preservePath }),
+      preservePath,
+    ),
+  );
+  if (
+    builtins.length > 0 &&
+    isEntryPermitted(candidate, builtins, exactMatch)
+  ) {
+    return candidate.normalized;
   }
   let envHint: string | undefined;
   if (options.envVars !== undefined && options.envVars.length > 0) {
     envHint = options.envVars.join(" or ");
   }
-  const envResult = collectEnvAllowedUrls(
-    options,
-    envHint ?? "allowed base URLs",
-    allowedPaths,
-  );
-  const allowed = [...new Set([...builtins, ...envResult.entries])];
+  const rawEnv = readRawEnvAllowlistEntries(options.envVars);
+  const envEntries: ParsedAllowedEntry[] = [];
+  for (const rawEntry of rawEnv.entries) {
+    const validated = validateAllowlistEntry(
+      rawEntry,
+      options,
+      envHint ?? "allowed base URLs",
+      allowedPaths,
+    );
+    if (validated !== undefined) {
+      envEntries.push(validated);
+    }
+  }
+  const allowed = [...builtins, ...envEntries];
   const enforceAllowlist =
     options.requireAllowlist === true ||
     allowed.length > 0 ||
-    envResult.hasNonEmptyEnv;
-  if (enforceAllowlist && !isUrlPermitted(normalized, allowed, options)) {
+    rawEnv.hasNonEmptyEnv;
+  if (enforceAllowlist && !isEntryPermitted(candidate, allowed, exactMatch)) {
     throw new Error(
       formatNotAllowedMessage(service, parsed, options.preservePath, envHint),
     );
   }
-  return normalized;
+  return candidate.normalized;
 }
 
 /** Options controlling extractJsonErrorField extraction and redaction. */
@@ -1411,19 +1373,6 @@ function extractOAuthErrorDetail(
   return desc ?? code ?? readOptionalString(record.message);
 }
 
-function extractFirstErrorField(
-  record: Record<string, unknown>,
-  fields: readonly string[],
-): string | undefined {
-  for (const field of fields) {
-    const candidate = readOptionalString(record[field]);
-    if (candidate !== undefined) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
 /**
  * Safely parses a JSON error body, extracts the first matching string field,
  * redacts secrets, collapses whitespace, and truncates to maxChars.
@@ -1439,14 +1388,17 @@ export function extractJsonErrorField(
   if (!parsed.ok || !isPlainObject(parsed.value)) {
     return undefined;
   }
+  const record = parsed.value;
   let raw: string | undefined;
   if (options?.combineOAuthError === true) {
-    raw = extractOAuthErrorDetail(parsed.value);
+    raw = extractOAuthErrorDetail(record);
   } else {
-    raw = extractFirstErrorField(
-      parsed.value,
-      options?.fields ?? DEFAULT_ERROR_DETAIL_FIELDS,
-    );
+    for (const field of options?.fields ?? DEFAULT_ERROR_DETAIL_FIELDS) {
+      raw = readOptionalString(record[field]);
+      if (raw !== undefined) {
+        break;
+      }
+    }
   }
   if (raw === undefined) {
     return undefined;
@@ -1479,13 +1431,14 @@ export function checkOperationDeadline(
     return { kind: "cancelled", message: "HTTP request was cancelled." };
   }
   const deadlineAt = operation?.deadlineAt;
-  if (deadlineAt !== undefined) {
-    if (!Number.isFinite(deadlineAt)) {
-      return { kind: "timeout", message: "Operation deadline is invalid." };
-    }
-    if (deadlineAt <= Date.now()) {
-      return { kind: "timeout", message: "Operation deadline exceeded." };
-    }
+  if (deadlineAt === undefined) {
+    return undefined;
+  }
+  if (!Number.isFinite(deadlineAt)) {
+    return { kind: "timeout", message: "Operation deadline is invalid." };
+  }
+  if (deadlineAt <= Date.now()) {
+    return { kind: "timeout", message: "Operation deadline exceeded." };
   }
   return undefined;
 }
@@ -1517,28 +1470,17 @@ export function parseLinkHeader(linkHeader: string | null): ParsedLinkEntry[] {
       continue;
     }
     const params: Record<string, string> = {};
-    LINK_PARAM_PATTERN.lastIndex = 0;
-    for (
-      let param = LINK_PARAM_PATTERN.exec(rawParams);
-      param !== null;
-      param = LINK_PARAM_PATTERN.exec(rawParams)
-    ) {
+    for (const param of rawParams.matchAll(LINK_PARAM_PATTERN)) {
       const key = param[1].toLowerCase();
-      if (RESERVED_OBJECT_KEYS.has(key)) {
-        continue;
+      if (!RESERVED_OBJECT_KEYS.has(key)) {
+        params[key] = param.at(2) ?? param.at(3) ?? "";
       }
-      const quoted: string | undefined = param.at(2);
-      const bare: string | undefined = param.at(3);
-      params[key] = quoted ?? bare ?? "";
     }
     const relRaw = Object.hasOwn(params, "rel") ? params.rel : "";
-    let rels: string[] = [];
-    if (relRaw.length > 0) {
-      rels = relRaw
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((token) => token.length > 0);
-    }
+    const rels = relRaw
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((token) => token.length > 0);
     entries.push({ url, rels, params });
   }
   return entries;
@@ -1598,12 +1540,7 @@ export function resolveSameOriginUrl(
   if (hasEncodedTraversal(parsed.pathname, candidateUrl.split(/[?#]/, 1)[0])) {
     throw new Error(`${label} contains encoded path traversal.`);
   }
-  const basePath = base.pathname.replace(/\/+$/, "");
-  if (
-    basePath.length > 0 &&
-    parsed.pathname !== basePath &&
-    !parsed.pathname.startsWith(`${basePath}/`)
-  ) {
+  if (!isWithinPathPrefix(parsed.pathname, normalizePathname(base.pathname))) {
     throw new Error(`${label} points outside the configured API base path.`);
   }
   return parsed.toString();

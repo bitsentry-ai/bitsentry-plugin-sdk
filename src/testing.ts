@@ -124,52 +124,37 @@ export type StubFetch = typeof fetch & {
   readonly calls: readonly StubFetchCall[];
 };
 
-function resolveRequestUrl(input: RequestInfo | URL): string {
-  if (typeof input === "string") {
-    return input;
+function resolveRequestBody(body: BodyInit | null | undefined): string | null {
+  if (body === undefined || body === null) {
+    return null;
   }
-  return input instanceof URL ? input.toString() : input.url;
-}
-
-function resolveRequestMethod(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): string {
-  if (init?.method !== undefined) {
-    return init.method.toUpperCase();
+  if (typeof body === "string" || body instanceof URLSearchParams) {
+    return body.toString();
   }
-  if (typeof input !== "string" && !(input instanceof URL)) {
-    return input.method.toUpperCase();
-  }
-  return "GET";
+  return "[binary body]";
 }
 
 function describeCall(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
 ): StubFetchCall {
+  const isUrlOrString = typeof input === "string" || input instanceof URL;
   const request = input instanceof Request ? input : undefined;
+  let url: string;
+  if (typeof input === "string") {
+    url = input;
+  } else {
+    url = input instanceof URL ? input.toString() : input.url;
+  }
+  const rawMethod = init?.method ?? (isUrlOrString ? "GET" : input.method);
   return {
-    url: resolveRequestUrl(input),
-    method: resolveRequestMethod(input, init),
+    url,
+    method: rawMethod.toUpperCase(),
     headers: new Headers(init?.headers ?? request?.headers),
-    body: resolveRequestBody(init),
+    body: resolveRequestBody(init?.body),
     signal: init?.signal === undefined ? request?.signal : init.signal,
     redirect: init?.redirect ?? request?.redirect,
   };
-}
-
-function resolveRequestBody(init: RequestInit | undefined): string | null {
-  if (init?.body === undefined || init.body === null) {
-    return null;
-  }
-  if (typeof init.body === "string") {
-    return init.body;
-  }
-  if (init.body instanceof URLSearchParams) {
-    return init.body.toString();
-  }
-  return "[binary body]";
 }
 
 async function resolveStep(

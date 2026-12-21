@@ -52,11 +52,73 @@ type ValidationState = {
   maxDepth: number;
 };
 
-function checkMemoizedNode(
-  node: object,
+const OK_LEAF: NodeCheckResult = { ok: true, height: 0 };
+
+function isJsonPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function depthExceeded(maxDepth: number): NodeCheckResult {
+  return {
+    ok: false,
+    reason: `Value exceeds maximum JSON nesting depth of ${String(maxDepth)}.`,
+  };
+}
+
+function validateObjectEntries(
+  node: Record<string, unknown>,
   state: ValidationState,
   depth: number,
-): NodeCheckResult | undefined {
+): NodeCheckResult {
+  let maxChildHeight = 0;
+  for (const [key, item] of Object.entries(node)) {
+    if (RESERVED_OBJECT_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `Reserved object key "${key}" is not allowed.`,
+      };
+    }
+    if (state.forbiddenKeys?.has(key) === true) {
+      return {
+        ok: false,
+        reason: `Forbidden object key "${key}" is not allowed.`,
+      };
+    }
+    const result = validateJsonNode(item, state, depth + 1);
+    if (!result.ok) {
+      return result;
+    }
+    maxChildHeight = Math.max(maxChildHeight, result.height + 1);
+  }
+  return { ok: true, height: maxChildHeight };
+}
+
+function validateArrayItems(
+  node: readonly unknown[],
+  state: ValidationState,
+  depth: number,
+): NodeCheckResult {
+  let maxChildHeight = 0;
+  for (const item of node) {
+    const result = validateJsonNode(item, state, depth + 1);
+    if (!result.ok) {
+      return result;
+    }
+    maxChildHeight = Math.max(maxChildHeight, result.height + 1);
+  }
+  return { ok: true, height: maxChildHeight };
+}
+
+function validateContainer(
+  node: unknown[] | Record<string, unknown>,
+  state: ValidationState,
+  depth: number,
+): NodeCheckResult {
   if (state.seen.has(node)) {
     return {
       ok: false,
@@ -64,71 +126,24 @@ function checkMemoizedNode(
     };
   }
   const knownHeight = state.validatedHeights.get(node);
-  if (knownHeight === undefined) {
-    return undefined;
-  }
-  if (depth + knownHeight > state.maxDepth) {
-    return {
-      ok: false,
-      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
-    };
-  }
-  return { ok: true, height: knownHeight };
-}
-
-function forbiddenKeyReason(
-  key: string,
-  state: ValidationState,
-): string | undefined {
-  if (RESERVED_OBJECT_KEYS.has(key)) {
-    return `Reserved object key "${key}" is not allowed.`;
-  }
-  if (state.forbiddenKeys?.has(key) === true) {
-    return `Forbidden object key "${key}" is not allowed.`;
-  }
-  return undefined;
-}
-
-function* arrayChildren(
-  items: readonly unknown[],
-): Generator<readonly [undefined, unknown]> {
-  for (const item of items) {
-    yield [undefined, item];
-  }
-}
-
-function validateContainer(
-  node: readonly unknown[] | Record<string, unknown>,
-  state: ValidationState,
-  depth: number,
-): NodeCheckResult {
-  const cached = checkMemoizedNode(node, state, depth);
-  if (cached !== undefined) {
-    return cached;
+  if (knownHeight !== undefined) {
+    if (depth + knownHeight > state.maxDepth) {
+      return depthExceeded(state.maxDepth);
+    }
+    return { ok: true, height: knownHeight };
   }
   state.seen.add(node);
-  let maxChildHeight = 0;
   try {
-    let children: Iterable<readonly [string | undefined, unknown]>;
+    let result: NodeCheckResult;
     if (Array.isArray(node)) {
-      children = arrayChildren(node);
+      result = validateArrayItems(node, state, depth);
     } else {
-      children = Object.entries(node);
+      result = validateObjectEntries(node, state, depth);
     }
-    for (const [key, item] of children) {
-      const reason =
-        key === undefined ? undefined : forbiddenKeyReason(key, state);
-      if (reason !== undefined) {
-        return { ok: false, reason };
-      }
-      const result = validateJsonNode(item, state, depth + 1);
-      if (!result.ok) {
-        return result;
-      }
-      maxChildHeight = Math.max(maxChildHeight, result.height + 1);
+    if (result.ok) {
+      state.validatedHeights.set(node, result.height);
     }
-    state.validatedHeights.set(node, maxChildHeight);
-    return { ok: true, height: maxChildHeight };
+    return result;
   } finally {
     state.seen.delete(node);
   }
@@ -140,22 +155,12 @@ function validateJsonNode(
   depth: number,
 ): NodeCheckResult {
   if (depth > state.maxDepth) {
-    return {
-      ok: false,
-      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
-    };
+    return depthExceeded(state.maxDepth);
   }
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  ) {
-    return { ok: true, height: 0 };
+  if (isJsonPrimitive(value)) {
+    return OK_LEAF;
   }
   if (typeof value === "number") {
-    if (Number.isFinite(value)) {
-      return { ok: true, height: 0 };
-    }
     return {
       ok: false,
       reason: "Non-finite numbers are not JSON-serializable.",
@@ -181,22 +186,22 @@ export function validateJsonValue(
 ): JsonValidationResult {
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_JSON_DEPTH;
   if (!Number.isInteger(maxDepth) || maxDepth < 0) {
-    return {
-      ok: false,
-      reason: "maxDepth must be a non-negative integer.",
-    };
+    return { ok: false, reason: "maxDepth must be a non-negative integer." };
   }
-  const state: ValidationState = {
-    seen: new Set<object>(),
-    validatedHeights: new Map<object, number>(),
-    forbiddenKeys: options?.forbiddenKeys,
-    maxDepth,
-  };
-  const result = validateJsonNode(value, state, 0);
-  if (!result.ok) {
-    return result;
+  if (isJsonPrimitive(value)) {
+    return { ok: true };
   }
-  return { ok: true };
+  const result = validateJsonNode(
+    value,
+    {
+      seen: new Set(),
+      validatedHeights: new Map(),
+      forbiddenKeys: options?.forbiddenKeys,
+      maxDepth,
+    },
+    0,
+  );
+  return result.ok ? { ok: true } : result;
 }
 
 /**
