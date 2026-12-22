@@ -63,13 +63,13 @@ export function requirePluginPersistence(
   const actions = new Map(
     descriptor.actions.map((action) => [action.id, action]),
   );
-  if (
-    actions.size !== descriptor.actions.length ||
-    contract.resources.some(
-      (resource) => actions.get(resource.readActionId)?.riskLevel !== "read",
-    )
-  ) {
+  if (actions.size !== descriptor.actions.length) {
     invalid();
+  }
+  for (const resource of contract.resources) {
+    if (actions.get(resource.readActionId)?.riskLevel !== "read") {
+      invalid();
+    }
   }
   return contract;
 }
