@@ -21,10 +21,7 @@ export function isPlainRecord(
  * Returns the input when it is a plain record, or an empty object otherwise.
  */
 export function readRecord(value: unknown): Record<string, unknown> {
-  if (isPlainRecord(value)) {
-    return value;
-  }
-  return {};
+  return readOptionalRecord(value) ?? {};
 }
 
 /**
@@ -33,36 +30,25 @@ export function readRecord(value: unknown): Record<string, unknown> {
 export function readOptionalRecord(
   value: unknown,
 ): Record<string, unknown> | undefined {
-  if (isPlainRecord(value)) {
-    return value;
-  }
-  return undefined;
+  return isPlainRecord(value) ? value : undefined;
 }
 
 /**
  * Returns a trimmed non-empty string when given a string, or the fallback.
  */
 export function readString(value: unknown, fallback = ""): string {
-  if (typeof value === "string") {
-    const normalized = value.trim();
-    if (normalized.length > 0) {
-      return normalized;
-    }
-  }
-  return fallback;
+  return readOptionalString(value) ?? fallback;
 }
 
 /**
  * Returns a trimmed non-empty string, or undefined if missing or blank.
  */
 export function readOptionalString(value: unknown): string | undefined {
-  if (typeof value === "string") {
-    const normalized = value.trim();
-    if (normalized.length > 0) {
-      return normalized;
-    }
+  if (typeof value !== "string") {
+    return undefined;
   }
-  return undefined;
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 /**
@@ -86,11 +72,9 @@ export function readStringArray(value: unknown): string[] {
   }
   const result: string[] = [];
   for (const item of value) {
-    if (typeof item === "string") {
-      const normalized = item.trim();
-      if (normalized.length > 0) {
-        result.push(normalized);
-      }
+    const normalized = readOptionalString(item);
+    if (normalized !== undefined) {
+      result.push(normalized);
     }
   }
   return result;
@@ -102,8 +86,7 @@ export function readStringArray(value: unknown): string[] {
  */
 export function readScalarString(value: unknown, fallback = ""): string {
   if (typeof value === "string") {
-    const normalized = value.trim();
-    return normalized.length > 0 ? normalized : fallback;
+    return readString(value, fallback);
   }
   if (
     (typeof value === "number" && Number.isFinite(value)) ||
@@ -134,18 +117,9 @@ export function pickFirstString(
  * returning undefined otherwise.
  */
 export function readOptionalNumber(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : undefined;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (trimmed.length === 0) {
-      return undefined;
-    }
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-  return undefined;
+  const n =
+    typeof value === "number" ? value : Number(readOptionalString(value));
+  return Number.isFinite(n) ? n : undefined;
 }
 
 /**
@@ -165,13 +139,9 @@ export function readOptionalBoolean(value: unknown): boolean | undefined {
  * Extracts trimmed non-empty strings from either an array or a comma/newline-delimited string.
  */
 export function readDelimitedStringArray(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return readStringArray(value);
-  }
-  if (typeof value === "string") {
-    return readStringArray(value.split(/\r?\n|,/));
-  }
-  return [];
+  return readStringArray(
+    typeof value === "string" ? value.split(/\r?\n|,/) : value,
+  );
 }
 
 /** Options controlling requireSafeInt bounds and optional fallback. */
@@ -245,16 +215,7 @@ export function requireRecordArray(
  * Returns all plain record items from an array, or an empty array for non-arrays.
  */
 export function readRecordArray(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const records: Record<string, unknown>[] = [];
-  for (const item of value) {
-    if (isPlainRecord(item)) {
-      records.push(item);
-    }
-  }
-  return records;
+  return Array.isArray(value) ? value.filter(isPlainRecord) : [];
 }
 
 /**
@@ -282,13 +243,13 @@ export function boundedInteger(
   max: number,
   min = 1,
 ): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
   const lower = Math.min(min, max);
   const upper = Math.max(min, max);
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const clamped = Math.max(lower, Math.min(upper, Math.trunc(value)));
-    return clamped === 0 ? 0 : clamped;
-  }
-  return fallback;
+  const clamped = Math.max(lower, Math.min(upper, Math.trunc(value)));
+  return clamped === 0 ? 0 : clamped;
 }
 
 function isValidCalendarDate(
@@ -317,17 +278,8 @@ function isValidTimeParts(
   if (hourText === undefined || minuteText === undefined) {
     return true;
   }
-  const hour = Number.parseInt(hourText, 10);
-  const minute = Number.parseInt(minuteText, 10);
-  const second = secondText === undefined ? 0 : Number.parseInt(secondText, 10);
-  return (
-    hour >= 0 &&
-    hour <= 23 &&
-    minute >= 0 &&
-    minute <= 59 &&
-    second >= 0 &&
-    second <= 60
-  );
+  const second = secondText === undefined ? 0 : Number(secondText);
+  return Number(hourText) <= 23 && Number(minuteText) <= 59 && second <= 60;
 }
 
 /**
@@ -338,44 +290,33 @@ function isValidTimeParts(
  */
 export function parseIsoDate(value: unknown): Date | undefined {
   if (value instanceof Date) {
-    if (Number.isFinite(value.getTime())) {
-      return new Date(value.getTime());
-    }
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? new Date(ms) : undefined;
+  }
+  const trimmed = readOptionalString(value);
+  const match = trimmed === undefined ? null : ISO_DATE_PATTERN.exec(trimmed);
+  if (trimmed === undefined || match === null) {
     return undefined;
   }
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  const match = ISO_DATE_PATTERN.exec(trimmed);
-  if (match === null) {
-    return undefined;
-  }
-  const year = Number.parseInt(match[1], 10);
-  const month = Number.parseInt(match[2], 10);
-  const day = Number.parseInt(match[3], 10);
-  if (!isValidCalendarDate(year, month, day)) {
-    return undefined;
-  }
-  if (!isValidTimeParts(match[4], match[5], match[6])) {
+  if (
+    !isValidCalendarDate(
+      Number(match[1]),
+      Number(match[2]),
+      Number(match[3]),
+    ) ||
+    !isValidTimeParts(match[4], match[5], match[6])
+  ) {
     return undefined;
   }
   const parsed = new Date(trimmed);
-  if (!Number.isFinite(parsed.getTime())) {
-    return undefined;
-  }
-  return parsed;
+  return Number.isFinite(parsed.getTime()) ? parsed : undefined;
 }
 
 function createSafeRecord(owned: WeakSet<object>): Record<string, unknown> {
-  const created: unknown = Object.create(null);
-  if (isPlainRecord(created)) {
-    owned.add(created);
-    return created;
-  }
-  const fallback: Record<string, unknown> = {};
-  owned.add(fallback);
-  return fallback;
+  const raw: unknown = Object.create(null);
+  const record: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
+  owned.add(record);
+  return record;
 }
 
 function assertSafeKey(key: string): void {
@@ -397,20 +338,7 @@ function sanitizeNestedValue(
       `Nested value exceeds maximum depth of ${String(DEFAULT_MAX_JSON_DEPTH)} in dotted key expansion.`,
     );
   }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      throw new Error("Circular reference in dotted key expansion.");
-    }
-    seen.add(value);
-    try {
-      return value.map((item) =>
-        sanitizeNestedValue(item, owned, seen, depth + 1),
-      );
-    } finally {
-      seen.delete(value);
-    }
-  }
-  if (!isPlainRecord(value)) {
+  if (!Array.isArray(value) && !isPlainRecord(value)) {
     return value;
   }
   if (seen.has(value)) {
@@ -418,6 +346,11 @@ function sanitizeNestedValue(
   }
   seen.add(value);
   try {
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        sanitizeNestedValue(item, owned, seen, depth + 1),
+      );
+    }
     const copy = createSafeRecord(owned);
     for (const [key, entry] of Object.entries(value)) {
       assertSafeKey(key);
@@ -472,12 +405,11 @@ function assignDottedPath(
  */
 export function expandDottedKeysSafe(value: unknown): Record<string, unknown> {
   const owned = new WeakSet();
-  const seen = new Set<object>();
   const expanded = createSafeRecord(owned);
   if (!isPlainRecord(value)) {
     return expanded;
   }
-
+  const seen = new Set<object>();
   const entries = Object.entries(value);
   for (const [key, entry] of entries) {
     if (!key.includes(".")) {
@@ -485,17 +417,14 @@ export function expandDottedKeysSafe(value: unknown): Record<string, unknown> {
       expanded[key] = sanitizeNestedValue(entry, owned, seen, 1);
     }
   }
-
   for (const [key, entry] of entries) {
     if (!key.includes(".")) {
       continue;
     }
     const parts = key.split(".");
-    if (parts.some((part) => part.length === 0)) {
-      continue;
+    if (!parts.some((part) => part.length === 0)) {
+      assignDottedPath(expanded, parts, entry, owned, seen);
     }
-    assignDottedPath(expanded, parts, entry, owned, seen);
   }
-
   return expanded;
 }

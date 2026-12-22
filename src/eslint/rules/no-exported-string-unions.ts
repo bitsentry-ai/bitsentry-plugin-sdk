@@ -1,15 +1,17 @@
 import type { Rule } from "eslint";
-import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
+import {
+  hasNodeType,
+  isSourceLocation,
+  stringLiteralValue,
+} from "./ast-guards.js";
 
 function isStringLiteralType(node: unknown): boolean {
   if (hasNodeType(node, "TSUnionType") && Array.isArray(node.types)) {
-    return node.types.every((part) => isStringLiteralType(part));
-  }
-  if (!hasNodeType(node, "TSLiteralType") || !isAstRecord(node.literal)) {
-    return false;
+    return node.types.every(isStringLiteralType);
   }
   return (
-    node.literal.type === "Literal" && typeof node.literal.value === "string"
+    hasNodeType(node, "TSLiteralType") &&
+    stringLiteralValue(node.literal) !== undefined
   );
 }
 
@@ -38,17 +40,13 @@ export const noExportedStringUnionsRule: Rule.RuleModule = {
         }
         const annotation = alias.typeAnnotation;
         if (
+          !hasNodeType(alias.id, "Identifier") ||
+          typeof alias.id.name !== "string" ||
+          !isSourceLocation(alias.id.loc) ||
           !hasNodeType(annotation, "TSUnionType") ||
           !Array.isArray(annotation.types) ||
           annotation.types.length < 2 ||
-          !annotation.types.every((part) => isStringLiteralType(part))
-        ) {
-          return;
-        }
-        if (
-          !hasNodeType(alias.id, "Identifier") ||
-          typeof alias.id.name !== "string" ||
-          !isSourceLocation(alias.id.loc)
+          !annotation.types.every(isStringLiteralType)
         ) {
           return;
         }

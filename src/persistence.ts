@@ -56,19 +56,18 @@ export function requirePluginPersistence(
   if (contract === undefined) {
     throw new PluginPersistenceError("upgrade_required");
   }
-  const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
+  const authKeys = credentialKeysOf(descriptor);
   if (contract.configFields.some((field) => authKeys.has(field.key))) {
     invalid();
   }
-  const actionIds = descriptor.actions.map((action) => action.id);
-  if (new Set(actionIds).size !== actionIds.length) {
+  const actions = new Map(
+    descriptor.actions.map((action) => [action.id, action]),
+  );
+  if (actions.size !== descriptor.actions.length) {
     invalid();
   }
   for (const resource of contract.resources) {
-    const action = descriptor.actions.find(
-      (candidate) => candidate.id === resource.readActionId,
-    );
-    if (action?.riskLevel !== "read") {
+    if (actions.get(resource.readActionId)?.riskLevel !== "read") {
       invalid();
     }
   }
@@ -98,24 +97,29 @@ function matchesField(
   }
 }
 
-function assertValidJsonSnapshot(
+function credentialKeysOf(
+  descriptor: DesktopPluginDescriptor,
+): ReadonlySet<string> {
+  return new Set(descriptor.auth.fields.map(({ key }) => key));
+}
+
+function cloneJsonSnapshot(
+  forbiddenKeys: ReadonlySet<string>,
   value: unknown,
-  credentialKeys: ReadonlySet<string>,
-): void {
-  const verdict = validateJsonValue(value, { forbiddenKeys: credentialKeys });
-  if (!verdict.ok) {
+): unknown {
+  const snapshot: unknown = structuredClone(value);
+  if (!validateJsonValue(snapshot, { forbiddenKeys }).ok) {
     invalid();
   }
+  return snapshot;
 }
 
 function assertFieldsMatch(
   contract: DesktopPluginPersistence,
   record: Record<string, unknown>,
 ): void {
-  const fields = new Map(
-    contract.configFields.map((field) => [field.key, field]),
-  );
-  if (Object.keys(record).some((key) => !fields.has(key))) {
+  const allowedKeys = new Set(contract.configFields.map((field) => field.key));
+  if (Object.keys(record).some((key) => !allowedKeys.has(key))) {
     invalid();
   }
   for (const field of contract.configFields) {
@@ -144,11 +148,7 @@ export function validatePluginConnectionShape(
     throw new PluginPersistenceError("upgrade_required");
   }
   try {
-    const value: unknown = structuredClone(input);
-    const credentialKeys = new Set(
-      descriptor.auth.fields.map((field) => field.key),
-    );
-    assertValidJsonSnapshot(value, credentialKeys);
+    const value = cloneJsonSnapshot(credentialKeysOf(descriptor), input);
     if (!isPlainObject(value)) {
       invalid();
     }
@@ -206,20 +206,16 @@ export function validatePluginResourceState(
     invalid();
   }
   try {
-    const credentialKeys = new Set(
-      plugin.auth.fields.map((field) => field.key),
-    );
-    const snapshot: unknown = structuredClone(state);
-    assertValidJsonSnapshot(snapshot, credentialKeys);
-    const result: unknown = structuredClone(
+    const credentialKeys = credentialKeysOf(plugin);
+    const snapshot = cloneJsonSnapshot(credentialKeys, state);
+    return cloneJsonSnapshot(
+      credentialKeys,
       plugin.persistence.validateResourceState({
         resourceType,
         version,
         state: snapshot,
       }),
     );
-    assertValidJsonSnapshot(result, credentialKeys);
-    return result;
   } catch {
     return invalid();
   }
@@ -245,11 +241,7 @@ export function upgradePluginConnectionConfig(
     throw new PluginPersistenceError("upgrade_required");
   }
   try {
-    const snapshot: unknown = structuredClone(input);
-    const credentialKeys = new Set(
-      plugin.auth.fields.map((field) => field.key),
-    );
-    assertValidJsonSnapshot(snapshot, credentialKeys);
+    const snapshot = cloneJsonSnapshot(credentialKeysOf(plugin), input);
     if (!isPlainObject(snapshot)) {
       invalid();
     }

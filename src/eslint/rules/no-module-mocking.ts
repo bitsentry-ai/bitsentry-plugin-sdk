@@ -1,8 +1,14 @@
 /* License: Adapted from dmmulroy/anti-slop no-module-mocking (MIT, Copyright (c) 2026 Dillon Mulroy). */
 import type { Rule, Scope, SourceCode } from "eslint";
-import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
+import {
+  hasNodeType,
+  identifierName,
+  importedSpecifierName,
+  isAstRecord,
+  isSourceLocation,
+  stringLiteralValue,
+} from "./ast-guards.js";
 
-const TYPE_DEFINITION_KINDS = new Set<string>(["Type"]);
 const MODULE_MOCK_METHODS = new Set([
   "doMock",
   "mock",
@@ -15,50 +21,29 @@ function resolveVariable(
   identifier: Rule.Node,
   name: string,
 ): Scope.Variable | undefined {
-  let scope: Scope.Scope | null = sourceCode.getScope(identifier);
-  while (scope !== null) {
+  for (
+    let scope: Scope.Scope | null = sourceCode.getScope(identifier);
+    scope !== null;
+    scope = scope.upper
+  ) {
     const variable = scope.set.get(name);
     if (variable !== undefined) {
       return variable;
     }
-    scope = scope.upper;
-  }
-  return undefined;
-}
-
-function importedName(node: Scope.Definition["node"]): string | undefined {
-  if (!hasNodeType(node, "ImportSpecifier") || !isAstRecord(node.imported)) {
-    return undefined;
-  }
-  if (
-    node.imported.type === "Identifier" &&
-    typeof node.imported.name === "string"
-  ) {
-    return node.imported.name;
-  }
-  if (typeof node.imported.value === "string") {
-    return node.imported.value;
   }
   return undefined;
 }
 
 function isTypeOnly(definition: Scope.Definition): boolean {
-  if (TYPE_DEFINITION_KINDS.has(definition.type)) {
+  const defType: string = definition.type;
+  if (defType === "Type") {
     return true;
   }
-  if (definition.type !== "ImportBinding") {
-    return false;
-  }
-  let parentRecord: Record<string, unknown> | undefined;
-  if (isAstRecord(definition.parent)) {
-    parentRecord = definition.parent;
-  }
-  let nodeRecord: Record<string, unknown> | undefined;
-  if (isAstRecord(definition.node)) {
-    nodeRecord = definition.node;
-  }
   return (
-    parentRecord?.importKind === "type" || nodeRecord?.importKind === "type"
+    definition.type === "ImportBinding" &&
+    ((isAstRecord(definition.parent) &&
+      definition.parent.importKind === "type") ||
+      (isAstRecord(definition.node) && definition.node.importKind === "type"))
   );
 }
 
@@ -71,7 +56,7 @@ function isTestFrameworkImport(definition: Scope.Definition): boolean {
     return false;
   }
   const source = definition.parent.source.value;
-  const name = importedName(definition.node);
+  const name = importedSpecifierName(definition.node);
   return (
     (source === "vitest" && name === "vi") ||
     (source === "@jest/globals" && name === "jest")
@@ -83,42 +68,17 @@ function isTestFrameworkObject(
   expression: unknown,
   fallbackNode: Rule.Node,
 ): boolean {
-  if (
-    !hasNodeType(expression, "Identifier") ||
-    typeof expression.name !== "string"
-  ) {
+  const name = identifierName(expression);
+  if (name === undefined) {
     return false;
   }
-  const variable = resolveVariable(sourceCode, fallbackNode, expression.name);
-  const valueDefinitions =
+  const variable = resolveVariable(sourceCode, fallbackNode, name);
+  const valueDefs =
     variable?.defs.filter((definition) => !isTypeOnly(definition)) ?? [];
-  if (valueDefinitions.length === 0) {
-    return expression.name === "vi" || expression.name === "jest";
+  if (valueDefs.length === 0) {
+    return name === "vi" || name === "jest";
   }
-  return valueDefinitions.some((definition) =>
-    isTestFrameworkImport(definition),
-  );
-}
-
-function extractMemberMethod(
-  callee: Record<string, unknown>,
-): string | undefined {
-  if (callee.computed === true) {
-    if (
-      hasNodeType(callee.property, "Literal") &&
-      typeof callee.property.value === "string"
-    ) {
-      return callee.property.value;
-    }
-    return undefined;
-  }
-  if (
-    hasNodeType(callee.property, "Identifier") &&
-    typeof callee.property.name === "string"
-  ) {
-    return callee.property.name;
-  }
-  return undefined;
+  return valueDefs.some(isTestFrameworkImport);
 }
 
 function isModuleMockCall(
@@ -126,13 +86,14 @@ function isModuleMockCall(
   callee: unknown,
   callNode: Rule.Node,
 ): boolean {
-  if (!hasNodeType(callee, "MemberExpression")) {
+  if (
+    !hasNodeType(callee, "MemberExpression") ||
+    !isTestFrameworkObject(sourceCode, callee.object, callNode)
+  ) {
     return false;
   }
-  if (!isTestFrameworkObject(sourceCode, callee.object, callNode)) {
-    return false;
-  }
-  const method = extractMemberMethod(callee);
+  const getter = callee.computed === true ? stringLiteralValue : identifierName;
+  const method = getter(callee.property);
   return method !== undefined && MODULE_MOCK_METHODS.has(method);
 }
 

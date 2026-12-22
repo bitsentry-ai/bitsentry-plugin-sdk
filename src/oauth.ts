@@ -105,13 +105,23 @@ function assertHttpsOAuthUrl(
   return parsed;
 }
 
-async function postTokenForm(
+async function runTokenGrant(
   options: CreatePkceOAuthActionsOptions,
   context: DesktopPluginCodeActionContext,
-  payload: URLSearchParams,
-  secrets: readonly string[],
+  buildGrant: (
+    input: Record<string, unknown>,
+  ) => readonly [Record<string, string>, readonly string[]],
   label: string,
-): Promise<NormalizedOAuthTokenResponse> {
+  summary: string,
+): Promise<DesktopPluginCodeActionHandlerResult> {
+  const clientId = requireString(context.input.clientId, "clientId");
+  const clientSecret = readOptionalString(context.input.clientSecret);
+  const [grantParams, extraSecrets] = buildGrant(context.input);
+  const payload = new URLSearchParams({ client_id: clientId, ...grantParams });
+  if (clientSecret !== undefined) {
+    payload.set("client_secret", clientSecret);
+  }
+  const secrets = collectSecrets(clientSecret, ...extraSecrets);
   const url = assertHttpsOAuthUrl(
     options.resolveTokenUrl(context.auth),
     options.providerName,
@@ -130,15 +140,17 @@ async function postTokenForm(
     label,
   });
   if (!result.ok) {
-    let message: string;
     if (options.formatError !== undefined) {
-      message = options.formatError(result, secrets);
-    } else {
-      message = defaultFormatOAuthError(options.providerName, result, secrets);
+      throw new Error(options.formatError(result, secrets));
     }
-    throw new Error(message);
+    throw new Error(
+      defaultFormatOAuthError(options.providerName, result, secrets),
+    );
   }
-  return normalizeTokenResponse(options.providerName, result.data);
+  return pluginSuccess(
+    summary,
+    normalizeTokenResponse(options.providerName, result.data),
+  );
 }
 
 /**
@@ -150,96 +162,6 @@ export function createPkceOAuthActions(
   options: CreatePkceOAuthActionsOptions,
 ): DesktopCodePluginAction[] {
   const { providerName } = options;
-
-  const buildAuthorizeUrl = (
-    context: DesktopPluginCodeActionContext,
-  ): DesktopPluginCodeActionHandlerResult => {
-    const { auth, input } = context;
-    const url = assertHttpsOAuthUrl(
-      options.resolveAuthorizeUrl(auth),
-      providerName,
-      "authorize",
-    );
-    url.searchParams.set(
-      "client_id",
-      requireString(input.clientId, "clientId"),
-    );
-    url.searchParams.set("response_type", "code");
-    url.searchParams.set(
-      "redirect_uri",
-      requireString(input.redirectUri, "redirectUri"),
-    );
-    const scopes = readStringArray(input.scopes);
-    if (scopes.length > 0) {
-      url.searchParams.set("scope", scopes.join(" "));
-    }
-    url.searchParams.set("state", requireString(input.state, "state"));
-    url.searchParams.set(
-      "code_challenge",
-      requireString(input.codeChallenge, "codeChallenge"),
-    );
-    url.searchParams.set("code_challenge_method", "S256");
-    return pluginSuccess(`Built ${providerName} OAuth authorize URL.`, {
-      authUrl: url.toString(),
-    });
-  };
-
-  const exchangeCodeForToken = async (
-    context: DesktopPluginCodeActionContext,
-  ): Promise<DesktopPluginCodeActionHandlerResult> => {
-    const { input } = context;
-    const clientId = requireString(input.clientId, "clientId");
-    const clientSecret = readOptionalString(input.clientSecret);
-    const code = requireString(input.code, "code");
-    const redirectUri = requireString(input.redirectUri, "redirectUri");
-    const codeVerifier = requireString(input.codeVerifier, "codeVerifier");
-    const payload = new URLSearchParams({
-      client_id: clientId,
-      grant_type: "authorization_code",
-      code,
-      redirect_uri: redirectUri,
-      code_verifier: codeVerifier,
-    });
-    if (clientSecret !== undefined) {
-      payload.set("client_secret", clientSecret);
-    }
-    const secrets = collectSecrets(clientSecret, code, codeVerifier);
-    const tokens = await postTokenForm(
-      options,
-      context,
-      payload,
-      secrets,
-      `${providerName} OAuth token exchange`,
-    );
-    return pluginSuccess(`Exchanged ${providerName} OAuth code.`, tokens);
-  };
-
-  const refreshToken = async (
-    context: DesktopPluginCodeActionContext,
-  ): Promise<DesktopPluginCodeActionHandlerResult> => {
-    const { input } = context;
-    const clientId = requireString(input.clientId, "clientId");
-    const clientSecret = readOptionalString(input.clientSecret);
-    const refreshTokenValue = requireString(input.refreshToken, "refreshToken");
-    const payload = new URLSearchParams({
-      client_id: clientId,
-      grant_type: "refresh_token",
-      refresh_token: refreshTokenValue,
-    });
-    if (clientSecret !== undefined) {
-      payload.set("client_secret", clientSecret);
-    }
-    const secrets = collectSecrets(clientSecret, refreshTokenValue);
-    const tokens = await postTokenForm(
-      options,
-      context,
-      payload,
-      secrets,
-      `${providerName} OAuth token refresh`,
-    );
-    return pluginSuccess(`Refreshed ${providerName} OAuth token.`, tokens);
-  };
-
   const clientIdField = pluginField("clientId", "Client ID", {
     required: true,
   });
@@ -267,7 +189,32 @@ export function createPkceOAuthActions(
         pluginField("state", "State", { required: true }),
         pluginField("codeChallenge", "Code challenge", { required: true }),
       ],
-      execute: buildAuthorizeUrl,
+      execute({ auth, input }) {
+        const url = assertHttpsOAuthUrl(
+          options.resolveAuthorizeUrl(auth),
+          providerName,
+          "authorize",
+        );
+        const set = (key: string, value: string): void => {
+          url.searchParams.set(key, value);
+        };
+        set("client_id", requireString(input.clientId, "clientId"));
+        set("response_type", "code");
+        set("redirect_uri", requireString(input.redirectUri, "redirectUri"));
+        const scopes = readStringArray(input.scopes);
+        if (scopes.length > 0) {
+          set("scope", scopes.join(" "));
+        }
+        set("state", requireString(input.state, "state"));
+        set(
+          "code_challenge",
+          requireString(input.codeChallenge, "codeChallenge"),
+        );
+        set("code_challenge_method", "S256");
+        return pluginSuccess(`Built ${providerName} OAuth authorize URL.`, {
+          authUrl: url.toString(),
+        });
+      },
     },
     {
       id: "exchange_code_for_token",
@@ -284,7 +231,30 @@ export function createPkceOAuthActions(
           secret: true,
         }),
       ],
-      execute: exchangeCodeForToken,
+      execute: (context) =>
+        runTokenGrant(
+          options,
+          context,
+          (input) => {
+            const code = requireString(input.code, "code");
+            const redirectUri = requireString(input.redirectUri, "redirectUri");
+            const codeVerifier = requireString(
+              input.codeVerifier,
+              "codeVerifier",
+            );
+            return [
+              {
+                grant_type: "authorization_code",
+                code,
+                redirect_uri: redirectUri,
+                code_verifier: codeVerifier,
+              },
+              [code, codeVerifier],
+            ];
+          },
+          `${providerName} OAuth token exchange`,
+          `Exchanged ${providerName} OAuth code.`,
+        ),
     },
     {
       id: "refresh_token",
@@ -299,7 +269,20 @@ export function createPkceOAuthActions(
           secret: true,
         }),
       ],
-      execute: refreshToken,
+      execute: (context) =>
+        runTokenGrant(
+          options,
+          context,
+          (input) => {
+            const value = requireString(input.refreshToken, "refreshToken");
+            return [
+              { grant_type: "refresh_token", refresh_token: value },
+              [value],
+            ];
+          },
+          `${providerName} OAuth token refresh`,
+          `Refreshed ${providerName} OAuth token.`,
+        ),
     },
   ];
 }

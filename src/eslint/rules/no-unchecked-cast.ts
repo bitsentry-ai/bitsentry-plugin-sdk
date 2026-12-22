@@ -1,6 +1,12 @@
 import type { Rule } from "eslint";
 import ts from "typescript";
-import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
+import {
+  hasNodeType,
+  identifierName,
+  isAstRecord,
+  isSourceLocation,
+  stringLiteralValue,
+} from "./ast-guards.js";
 
 type TypeServices = {
   program: ts.Program;
@@ -41,8 +47,9 @@ function rootIdentifier(name: unknown): Record<string, unknown> | undefined {
 }
 
 function lastLiteralPath(node: unknown): string | undefined {
-  if (hasNodeType(node, "Literal")) {
-    return typeof node.value === "string" ? node.value : undefined;
+  const literal = stringLiteralValue(node);
+  if (literal !== undefined) {
+    return literal;
   }
   if (hasNodeType(node, "CallExpression") && Array.isArray(node.arguments)) {
     return lastLiteralPath(node.arguments.at(-1));
@@ -92,14 +99,6 @@ function isModuleLoad(expression: unknown, loaders: Loaders): boolean {
   );
 }
 
-function importsData(type: Record<string, unknown>): boolean {
-  return (
-    isAstRecord(type.source) &&
-    typeof type.source.value === "string" &&
-    /\.json5?$/i.test(type.source.value)
-  );
-}
-
 function keepsTypeUnknownOrDeclared(
   type: unknown,
   source: unknown,
@@ -117,15 +116,17 @@ function keepsTypeUnknownOrDeclared(
       return false;
     }
     if (hasNodeType(type.exprName, "TSImportType")) {
-      return !importsData(type.exprName);
+      return !(
+        isAstRecord(type.exprName.source) &&
+        typeof type.exprName.source.value === "string" &&
+        /\.json5?$/i.test(type.exprName.source.value)
+      );
     }
     const root = rootIdentifier(type.exprName);
     return root !== undefined && isImported(root);
   }
   return (
-    type.type === "TSTypeReference" &&
-    hasNodeType(type.typeName, "Identifier") &&
-    type.typeName.name === "const"
+    type.type === "TSTypeReference" && identifierName(type.typeName) === "const"
   );
 }
 
@@ -136,11 +137,12 @@ const IMPORT_DECLARATION_KINDS = new Set([
   ts.SyntaxKind.ImportEqualsDeclaration,
 ]);
 
-const UNCHECKED_FLAGS = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
-const NULLISH_FLAGS =
-  ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void;
+const TF = ts.TypeFlags;
+const UNCHECKED_FLAGS = TF.Any | TF.Unknown;
+const NULLISH_FLAGS = TF.Null | TF.Undefined | TF.Void;
 const MAX_DEPTH = 12;
 const SIGNATURE_KINDS = [ts.SignatureKind.Call, ts.SignatureKind.Construct];
+const INDEX_KINDS = [ts.IndexKind.String, ts.IndexKind.Number];
 
 type Verdict = boolean | "pending";
 type Walk = {
@@ -148,6 +150,10 @@ type Walk = {
   casts: Map<ts.Type, Map<ts.Type, Verdict>>;
   contains: Map<ts.Type, Verdict>;
 };
+
+function hasFlag(type: ts.Type, flag: ts.TypeFlags): boolean {
+  return (type.flags & flag) !== 0;
+}
 
 function remembered(
   verdicts: Map<ts.Type, Verdict>,
@@ -165,15 +171,17 @@ function remembered(
 }
 
 function isObjectType(type: ts.Type): type is ts.ObjectType {
-  return (type.flags & ts.TypeFlags.Object) !== 0;
+  return hasFlag(type, TF.Object);
 }
 
-function isTypeReference(type: ts.ObjectType): type is ts.TypeReference {
-  return (type.objectFlags & ts.ObjectFlags.Reference) !== 0;
+function isTypeReference(type: ts.Type): type is ts.TypeReference {
+  return (
+    isObjectType(type) && (type.objectFlags & ts.ObjectFlags.Reference) !== 0
+  );
 }
 
 function typeReference(type: ts.Type): ts.TypeReference | undefined {
-  return isObjectType(type) && isTypeReference(type) ? type : undefined;
+  return isTypeReference(type) ? type : undefined;
 }
 
 function isNumericName(name: string): boolean {
@@ -210,13 +218,6 @@ function hasShape(checker: ts.TypeChecker, type: ts.Type): boolean {
   );
 }
 
-function isShapeless(checker: ts.TypeChecker, type: ts.Type): boolean {
-  if ((type.flags & ts.TypeFlags.NonPrimitive) !== 0) {
-    return true;
-  }
-  return isObjectType(type) && !hasShape(checker, type);
-}
-
 function containsUnknown(walk: Walk, type: ts.Type, depth: number): boolean {
   return remembered(walk.contains, type, () =>
     containsUnknownOnce(walk, type, depth),
@@ -229,14 +230,14 @@ function containsUnknownOnce(
   depth: number,
 ): boolean {
   const { checker } = walk;
-  if (depth > MAX_DEPTH || (type.flags & UNCHECKED_FLAGS) !== 0) {
+  if (depth > MAX_DEPTH || hasFlag(type, UNCHECKED_FLAGS)) {
     return true;
   }
-  if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) {
+  if (hasFlag(type, TF.TypeParameter)) {
     const constraint = checker.getBaseConstraintOfType(type);
     return (
       constraint === undefined ||
-      (constraint.flags & UNCHECKED_FLAGS) !== 0 ||
+      hasFlag(constraint, UNCHECKED_FLAGS) ||
       containsUnknown(walk, constraint, depth + 1)
     );
   }
@@ -255,19 +256,19 @@ function containsUnknownOnce(
   ) {
     return true;
   }
-  const dataProperties = type
+  const hasUnknownProp = type
     .getProperties()
-    .filter((property) => (property.flags & ts.SymbolFlags.Method) === 0);
-  if (
-    dataProperties.some((property) =>
-      containsUnknown(walk, checker.getTypeOfSymbol(property), depth + 1),
-    )
-  ) {
-    return true;
-  }
-  return checker
-    .getIndexInfosOfType(type)
-    .some((info) => containsUnknown(walk, info.type, depth + 1));
+    .some(
+      (property) =>
+        (property.flags & ts.SymbolFlags.Method) === 0 &&
+        containsUnknown(walk, checker.getTypeOfSymbol(property), depth + 1),
+    );
+  return (
+    hasUnknownProp ||
+    checker
+      .getIndexInfosOfType(type)
+      .some((info) => containsUnknown(walk, info.type, depth + 1))
+  );
 }
 
 function mentionsTypeParameter(
@@ -275,7 +276,7 @@ function mentionsTypeParameter(
   type: ts.Type,
   depth: number,
 ): boolean {
-  if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) {
+  if (hasFlag(type, TF.TypeParameter)) {
     return true;
   }
   if (depth > 3) {
@@ -302,52 +303,37 @@ function castsThroughTypeParameter(
   depth: number,
 ): boolean | undefined {
   const { checker } = walk;
-  if ((source.flags & ts.TypeFlags.TypeParameter) !== 0) {
+  if (hasFlag(source, TF.TypeParameter)) {
     const constraint = checker.getBaseConstraintOfType(source);
-    const unconstrained =
-      constraint === undefined || (constraint.flags & UNCHECKED_FLAGS) !== 0;
-    if (!unconstrained) {
+    if (constraint !== undefined && !hasFlag(constraint, UNCHECKED_FLAGS)) {
       return castsUnchecked(walk, constraint, target, depth);
     }
     if (depth === 0) {
-      return (target.flags & ts.TypeFlags.TypeParameter) === 0;
+      return !hasFlag(target, TF.TypeParameter);
     }
     return !mentionsTypeParameter(checker, target, 0);
   }
-  if ((target.flags & ts.TypeFlags.TypeParameter) === 0) {
+  if (!hasFlag(target, TF.TypeParameter)) {
     return undefined;
   }
   const constraint = checker.getBaseConstraintOfType(target);
-  if (
-    constraint === undefined ||
-    (constraint.flags & ts.TypeFlags.Unknown) !== 0
-  ) {
+  if (constraint === undefined || hasFlag(constraint, TF.Unknown)) {
     return containsUnknown(walk, source, depth);
   }
   return castsUnchecked(walk, source, constraint, depth);
-}
-
-function signatureArity(signature: ts.Signature): string {
-  return `${String(signature.getTypeParameters()?.length ?? 0)}/${String(signature.getParameters().length)}`;
 }
 
 function matchingOverloads(
   overloads: readonly ts.Signature[],
   expected: ts.Signature,
 ): readonly ts.Signature[] {
+  const arity = (sig: ts.Signature): string =>
+    `${String(sig.getTypeParameters()?.length ?? 0)}/${String(sig.getParameters().length)}`;
+  const targetArity = arity(expected);
   const sameArity = overloads.filter(
-    (overload) => signatureArity(overload) === signatureArity(expected),
+    (overload) => arity(overload) === targetArity,
   );
   return sameArity.length > 0 ? sameArity : overloads;
-}
-
-function parameterTypes(
-  checker: ts.TypeChecker,
-  signature: ts.Signature,
-): ts.Type[] {
-  return signature
-    .getParameters()
-    .map((parameter) => checker.getTypeOfSymbol(parameter));
 }
 
 function signatureCastsUnchecked(
@@ -367,21 +353,26 @@ function signatureCastsUnchecked(
   ) {
     return true;
   }
-  const sourceParameters = parameterTypes(checker, source);
-  return parameterTypes(checker, target).some(
-    (expected, index) =>
-      index < sourceParameters.length &&
-      (expected.flags & ts.TypeFlags.Any) === 0 &&
-      castsUnchecked(walk, expected, sourceParameters[index], depth),
-  );
+  const sourceParams = source.getParameters();
+  return target.getParameters().some((param, index) => {
+    if (index >= sourceParams.length) {
+      return false;
+    }
+    const expected = checker.getTypeOfSymbol(param);
+    return (
+      !hasFlag(expected, TF.Any) &&
+      castsUnchecked(
+        walk,
+        expected,
+        checker.getTypeOfSymbol(sourceParams[index]),
+        depth,
+      )
+    );
+  });
 }
 
 function declarationOf(type: ts.Type): ts.Type | ts.Symbol | undefined {
-  const reference = typeReference(type);
-  if (reference !== undefined) {
-    return reference.target;
-  }
-  return type.aliasSymbol ?? type.getSymbol();
+  return typeReference(type)?.target ?? type.aliasSymbol ?? type.getSymbol();
 }
 
 function castsIntoUnion(
@@ -391,7 +382,7 @@ function castsIntoUnion(
   depth: number,
 ): boolean {
   const candidates = target.types.filter(
-    (part) => (part.flags & NULLISH_FLAGS) === 0,
+    (part) => !hasFlag(part, NULLISH_FLAGS),
   );
   const declaration = declarationOf(source);
   let matching: ts.Type[] = [];
@@ -411,12 +402,15 @@ function castsUnchecked(
   target: ts.Type,
   depth: number,
 ): boolean {
-  const uncheckedTarget = depth === 0 ? ts.TypeFlags.Unknown : UNCHECKED_FLAGS;
-  if (source === target || (target.flags & uncheckedTarget) !== 0) {
+  const uncheckedTarget = depth === 0 ? TF.Unknown : UNCHECKED_FLAGS;
+  if (source === target || hasFlag(target, uncheckedTarget)) {
     return false;
   }
-  const targets = walk.casts.get(source) ?? new Map<ts.Type, Verdict>();
-  walk.casts.set(source, targets);
+  let targets = walk.casts.get(source);
+  if (targets === undefined) {
+    targets = new Map();
+    walk.casts.set(source, targets);
+  }
   return remembered(
     targets,
     target,
@@ -431,20 +425,20 @@ function castsObjectMembersUnchecked(
   depth: number,
 ): boolean {
   const { checker } = walk;
-  const sourceReference = typeReference(source);
-  const targetReference = typeReference(target);
+  const sourceRef = typeReference(source);
+  const targetRef = typeReference(target);
   if (
-    sourceReference !== undefined &&
-    targetReference !== undefined &&
-    sourceReference.target === targetReference.target
+    sourceRef !== undefined &&
+    targetRef !== undefined &&
+    sourceRef.target === targetRef.target
   ) {
-    const sourceArguments = checker.getTypeArguments(sourceReference);
+    const sourceArgs = checker.getTypeArguments(sourceRef);
     return checker
-      .getTypeArguments(targetReference)
+      .getTypeArguments(targetRef)
       .some(
         (expected, index) =>
-          index < sourceArguments.length &&
-          castsUnchecked(walk, sourceArguments[index], expected, depth + 1),
+          index < sourceArgs.length &&
+          castsUnchecked(walk, sourceArgs[index], expected, depth + 1),
       );
   }
   const memberIsUnchecked = target.getProperties().some((property) => {
@@ -454,10 +448,10 @@ function castsObjectMembersUnchecked(
       castsUnchecked(walk, actual, checker.getTypeOfSymbol(property), depth + 1)
     );
   });
-  if (memberIsUnchecked) {
-    return true;
-  }
-  return castsIndexesOrSignaturesUnchecked(walk, source, target, depth);
+  return (
+    memberIsUnchecked ||
+    castsIndexesOrSignaturesUnchecked(walk, source, target, depth)
+  );
 }
 
 function castsIndexesOrSignaturesUnchecked(
@@ -467,50 +461,46 @@ function castsIndexesOrSignaturesUnchecked(
   depth: number,
 ): boolean {
   const { checker } = walk;
-  const indexIsUnchecked = [ts.IndexKind.String, ts.IndexKind.Number].some(
-    (kind) => {
-      const expected = checker.getIndexInfoOfType(target, kind)?.type;
-      if (expected === undefined) {
-        return false;
-      }
-      const actual =
-        checker.getIndexInfoOfType(source, kind)?.type ??
-        checker.getIndexInfoOfType(source, ts.IndexKind.String)?.type;
-      if (
-        actual !== undefined &&
-        castsUnchecked(walk, actual, expected, depth + 1)
-      ) {
-        return true;
-      }
-      const members = source
-        .getProperties()
-        .filter(
-          (property) =>
-            kind === ts.IndexKind.String || isNumericName(property.getName()),
-        );
-      return members.some((property) =>
-        castsUnchecked(
-          walk,
-          checker.getTypeOfSymbol(property),
-          expected,
-          depth + 1,
-        ),
-      );
-    },
-  );
-  if (indexIsUnchecked) {
-    return true;
-  }
-  return SIGNATURE_KINDS.some((kind) => {
-    const overloads = checker.getSignaturesOfType(source, kind);
-    return checker
-      .getSignaturesOfType(target, kind)
-      .some((expected) =>
-        matchingOverloads(overloads, expected).some((overload) =>
-          signatureCastsUnchecked(walk, overload, expected, depth + 1),
-        ),
+  const indexIsUnchecked = INDEX_KINDS.some((kind) => {
+    const expected = checker.getIndexInfoOfType(target, kind)?.type;
+    if (expected === undefined) {
+      return false;
+    }
+    const actual =
+      checker.getIndexInfoOfType(source, kind)?.type ??
+      checker.getIndexInfoOfType(source, ts.IndexKind.String)?.type;
+    if (
+      actual !== undefined &&
+      castsUnchecked(walk, actual, expected, depth + 1)
+    ) {
+      return true;
+    }
+    return source
+      .getProperties()
+      .some(
+        (property) =>
+          (kind === ts.IndexKind.String || isNumericName(property.getName())) &&
+          castsUnchecked(
+            walk,
+            checker.getTypeOfSymbol(property),
+            expected,
+            depth + 1,
+          ),
       );
   });
+  return (
+    indexIsUnchecked ||
+    SIGNATURE_KINDS.some((kind) => {
+      const overloads = checker.getSignaturesOfType(source, kind);
+      return checker
+        .getSignaturesOfType(target, kind)
+        .some((expected) =>
+          matchingOverloads(overloads, expected).some((overload) =>
+            signatureCastsUnchecked(walk, overload, expected, depth + 1),
+          ),
+        );
+    })
+  );
 }
 
 function castsUncheckedOnce(
@@ -520,7 +510,7 @@ function castsUncheckedOnce(
   depth: number,
 ): boolean {
   const { checker } = walk;
-  if ((source.flags & UNCHECKED_FLAGS) !== 0) {
+  if (hasFlag(source, UNCHECKED_FLAGS)) {
     return true;
   }
   if (source.isUnion()) {
@@ -536,46 +526,32 @@ function castsUncheckedOnce(
   if (target.isUnion()) {
     return castsIntoUnion(walk, source, target, depth);
   }
-  const typeParameterVerdict = castsThroughTypeParameter(
+  const typeParamVerdict = castsThroughTypeParameter(
     walk,
     source,
     target,
     depth,
   );
-  if (typeParameterVerdict !== undefined) {
-    return typeParameterVerdict;
+  if (typeParamVerdict !== undefined) {
+    return typeParamVerdict;
   }
+  const isShapeless =
+    hasFlag(source, TF.NonPrimitive) ||
+    (isObjectType(source) && !hasShape(checker, source));
   if (
-    isShapeless(checker, source) &&
-    (target.flags & ts.TypeFlags.NonPrimitive) === 0 &&
+    isShapeless &&
+    !hasFlag(target, TF.NonPrimitive) &&
     hasShape(checker, target)
   ) {
     return true;
   }
-  const comparable = ts.TypeFlags.Object | ts.TypeFlags.Intersection;
   if (
-    (source.flags & comparable) === 0 ||
-    (target.flags & ts.TypeFlags.Object) === 0
+    !hasFlag(source, TF.Object | TF.Intersection) ||
+    !hasFlag(target, TF.Object)
   ) {
     return false;
   }
   return castsObjectMembersUnchecked(walk, source, target, depth);
-}
-
-function isModuleRequire(expression: unknown, loaders: Loaders): boolean {
-  if (
-    !hasNodeType(expression, "CallExpression") ||
-    !hasNodeType(expression.callee, "Identifier") ||
-    !Array.isArray(expression.arguments) ||
-    !loaders.isRequire(expression.callee)
-  ) {
-    return false;
-  }
-  return loadsCode(expression.arguments.at(0));
-}
-
-function declaredByNode(declaration: ts.Declaration): boolean {
-  return /[\\/]@types[\\/]node[\\/]/.test(declaration.getSourceFile().fileName);
 }
 
 function importedFromNodeModule(declaration: ts.Declaration): boolean {
@@ -630,47 +606,38 @@ export const noUncheckedCastRule: Rule.RuleModule = {
       isCreateRequire: (name) =>
         isCreateRequireNode(esTreeNodeToTSNodeMap.get(name)),
       isRequire: (name) =>
-        declarationsOf(esTreeNodeToTSNodeMap.get(name)).some((declaration) => {
-          if (declaredByNode(declaration)) {
-            return true;
-          }
-          if (
-            !ts.isVariableDeclaration(declaration) ||
-            declaration.initializer === undefined
-          ) {
-            return false;
-          }
-          const { initializer } = declaration;
-          return (
-            ts.isCallExpression(initializer) &&
-            isCreateRequireNode(initializer.expression)
-          );
-        }),
+        declarationsOf(esTreeNodeToTSNodeMap.get(name)).some(
+          (declaration) =>
+            /[\\/]@types[\\/]node[\\/]/.test(
+              declaration.getSourceFile().fileName,
+            ) ||
+            (ts.isVariableDeclaration(declaration) &&
+              declaration.initializer !== undefined &&
+              ts.isCallExpression(declaration.initializer) &&
+              isCreateRequireNode(declaration.initializer.expression)),
+        ),
     };
-    const isImported: IsImported = (name) => {
-      const tsNode = esTreeNodeToTSNodeMap.get(name);
-      if (tsNode === undefined) {
-        return false;
-      }
-      const symbol = checker.getSymbolAtLocation(tsNode);
-      return (
-        symbol?.declarations?.some((declaration) =>
-          IMPORT_DECLARATION_KINDS.has(declaration.kind),
-        ) ?? false
+    const isImported: IsImported = (name) =>
+      declarationsOf(esTreeNodeToTSNodeMap.get(name)).some((declaration) =>
+        IMPORT_DECLARATION_KINDS.has(declaration.kind),
       );
-    };
 
     function check(node: unknown): void {
+      const isRequireCall =
+        isCastNode(node) &&
+        hasNodeType(node.expression, "CallExpression") &&
+        hasNodeType(node.expression.callee, "Identifier") &&
+        isModuleLoad(node.expression, loaders);
       if (
         !isCastNode(node) ||
         !isSourceLocation(node.loc) ||
+        isRequireCall ||
         keepsTypeUnknownOrDeclared(
           node.typeAnnotation,
           node.expression,
           isImported,
           loaders,
-        ) ||
-        isModuleRequire(node.expression, loaders)
+        )
       ) {
         return;
       }
@@ -679,13 +646,11 @@ export const noUncheckedCastRule: Rule.RuleModule = {
       if (exprTsNode === undefined || castTsNode === undefined) {
         return;
       }
-      const source = checker.getTypeAtLocation(exprTsNode);
-      const target = checker.getTypeAtLocation(castTsNode);
       if (
         castsUnchecked(
           { checker, casts: new Map(), contains: new Map() },
-          source,
-          target,
+          checker.getTypeAtLocation(exprTsNode),
+          checker.getTypeAtLocation(castTsNode),
           0,
         )
       ) {

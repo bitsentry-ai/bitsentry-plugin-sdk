@@ -52,11 +52,73 @@ type ValidationState = {
   maxDepth: number;
 };
 
-function checkMemoizedNode(
-  node: object,
+const OK_LEAF: NodeCheckResult = { ok: true, height: 0 };
+
+function isJsonPrimitive(value: unknown): boolean {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+function depthExceeded(maxDepth: number): NodeCheckResult {
+  return {
+    ok: false,
+    reason: `Value exceeds maximum JSON nesting depth of ${String(maxDepth)}.`,
+  };
+}
+
+function validateObjectEntries(
+  node: Record<string, unknown>,
   state: ValidationState,
   depth: number,
-): NodeCheckResult | undefined {
+): NodeCheckResult {
+  let maxChildHeight = 0;
+  for (const [key, item] of Object.entries(node)) {
+    if (RESERVED_OBJECT_KEYS.has(key)) {
+      return {
+        ok: false,
+        reason: `Reserved object key "${key}" is not allowed.`,
+      };
+    }
+    if (state.forbiddenKeys?.has(key) === true) {
+      return {
+        ok: false,
+        reason: `Forbidden object key "${key}" is not allowed.`,
+      };
+    }
+    const result = validateJsonNode(item, state, depth + 1);
+    if (!result.ok) {
+      return result;
+    }
+    maxChildHeight = Math.max(maxChildHeight, result.height + 1);
+  }
+  return { ok: true, height: maxChildHeight };
+}
+
+function validateArrayItems(
+  node: readonly unknown[],
+  state: ValidationState,
+  depth: number,
+): NodeCheckResult {
+  let maxChildHeight = 0;
+  for (const item of node) {
+    const result = validateJsonNode(item, state, depth + 1);
+    if (!result.ok) {
+      return result;
+    }
+    maxChildHeight = Math.max(maxChildHeight, result.height + 1);
+  }
+  return { ok: true, height: maxChildHeight };
+}
+
+function validateContainer(
+  node: unknown[] | Record<string, unknown>,
+  state: ValidationState,
+  depth: number,
+): NodeCheckResult {
   if (state.seen.has(node)) {
     return {
       ok: false,
@@ -64,83 +126,26 @@ function checkMemoizedNode(
     };
   }
   const knownHeight = state.validatedHeights.get(node);
-  if (knownHeight === undefined) {
-    return undefined;
-  }
-  if (depth + knownHeight > state.maxDepth) {
-    return {
-      ok: false,
-      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
-    };
-  }
-  return { ok: true, height: knownHeight };
-}
-
-function validateArray(
-  items: readonly unknown[],
-  state: ValidationState,
-  depth: number,
-): NodeCheckResult {
-  const cached = checkMemoizedNode(items, state, depth);
-  if (cached !== undefined) {
-    return cached;
-  }
-  state.seen.add(items);
-  let maxChildHeight = 0;
-  try {
-    for (const item of items) {
-      const result = validateJsonNode(item, state, depth + 1);
-      if (!result.ok) {
-        return result;
-      }
-      if (result.height + 1 > maxChildHeight) {
-        maxChildHeight = result.height + 1;
-      }
+  if (knownHeight !== undefined) {
+    if (depth + knownHeight > state.maxDepth) {
+      return depthExceeded(state.maxDepth);
     }
-    state.validatedHeights.set(items, maxChildHeight);
-    return { ok: true, height: maxChildHeight };
-  } finally {
-    state.seen.delete(items);
+    return { ok: true, height: knownHeight };
   }
-}
-
-function validateRecord(
-  record: Record<string, unknown>,
-  state: ValidationState,
-  depth: number,
-): NodeCheckResult {
-  const cached = checkMemoizedNode(record, state, depth);
-  if (cached !== undefined) {
-    return cached;
-  }
-  state.seen.add(record);
-  let maxChildHeight = 0;
+  state.seen.add(node);
   try {
-    for (const [key, item] of Object.entries(record)) {
-      if (RESERVED_OBJECT_KEYS.has(key)) {
-        return {
-          ok: false,
-          reason: `Reserved object key "${key}" is not allowed.`,
-        };
-      }
-      if (state.forbiddenKeys?.has(key) === true) {
-        return {
-          ok: false,
-          reason: `Forbidden object key "${key}" is not allowed.`,
-        };
-      }
-      const result = validateJsonNode(item, state, depth + 1);
-      if (!result.ok) {
-        return result;
-      }
-      if (result.height + 1 > maxChildHeight) {
-        maxChildHeight = result.height + 1;
-      }
+    let result: NodeCheckResult;
+    if (Array.isArray(node)) {
+      result = validateArrayItems(node, state, depth);
+    } else {
+      result = validateObjectEntries(node, state, depth);
     }
-    state.validatedHeights.set(record, maxChildHeight);
-    return { ok: true, height: maxChildHeight };
+    if (result.ok) {
+      state.validatedHeights.set(node, result.height);
+    }
+    return result;
   } finally {
-    state.seen.delete(record);
+    state.seen.delete(node);
   }
 }
 
@@ -150,37 +155,24 @@ function validateJsonNode(
   depth: number,
 ): NodeCheckResult {
   if (depth > state.maxDepth) {
-    return {
-      ok: false,
-      reason: `Value exceeds maximum JSON nesting depth of ${String(state.maxDepth)}.`,
-    };
+    return depthExceeded(state.maxDepth);
   }
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  ) {
-    return { ok: true, height: 0 };
+  if (isJsonPrimitive(value)) {
+    return OK_LEAF;
   }
   if (typeof value === "number") {
-    if (Number.isFinite(value)) {
-      return { ok: true, height: 0 };
-    }
     return {
       ok: false,
       reason: "Non-finite numbers are not JSON-serializable.",
     };
   }
-  if (Array.isArray(value)) {
-    return validateArray(value, state, depth);
-  }
-  if (!isPlainObject(value)) {
+  if (!Array.isArray(value) && !isPlainObject(value)) {
     return {
       ok: false,
       reason: "Only plain objects, arrays, and JSON primitives are allowed.",
     };
   }
-  return validateRecord(value, state, depth);
+  return validateContainer(value, state, depth);
 }
 
 /**
@@ -194,22 +186,22 @@ export function validateJsonValue(
 ): JsonValidationResult {
   const maxDepth = options?.maxDepth ?? DEFAULT_MAX_JSON_DEPTH;
   if (!Number.isInteger(maxDepth) || maxDepth < 0) {
-    return {
-      ok: false,
-      reason: "maxDepth must be a non-negative integer.",
-    };
+    return { ok: false, reason: "maxDepth must be a non-negative integer." };
   }
-  const state: ValidationState = {
-    seen: new Set<object>(),
-    validatedHeights: new Map<object, number>(),
-    forbiddenKeys: options?.forbiddenKeys,
-    maxDepth,
-  };
-  const result = validateJsonNode(value, state, 0);
-  if (!result.ok) {
-    return result;
+  if (isJsonPrimitive(value)) {
+    return { ok: true };
   }
-  return { ok: true };
+  const result = validateJsonNode(
+    value,
+    {
+      seen: new Set(),
+      validatedHeights: new Map(),
+      forbiddenKeys: options?.forbiddenKeys,
+      maxDepth,
+    },
+    0,
+  );
+  return result.ok ? { ok: true } : result;
 }
 
 /**

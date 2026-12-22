@@ -251,7 +251,7 @@ describe("@bitsentry/plugin-sdk checkLintEscapes", () => {
       );
       writeFileSync(
         path.join(tempDir, "src", "clean.ts"),
-        "/** Clean export. */\nexport function add(a: number, b: number): number { return a + b; }\n",
+        '/** Clean export. */\nexport const note = "eslint-disable in string is fine";\nexport function add(a: number, b: number): number { return a + b; }\n',
       );
       writeFileSync(
         path.join(tempDir, "eslint.config.mjs"),
@@ -260,6 +260,23 @@ describe("@bitsentry/plugin-sdk checkLintEscapes", () => {
 
       const result = checkLintEscapes(tempDir);
       expect(result).toEqual({ ok: true, problems: [] });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches compact block directives and global/exported directives", () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), "plugin-sdk-dir-"));
+    try {
+      mkdirSync(path.join(tempDir, "src"), { recursive: true });
+      const disableWord = ["eslint", "disable"].join("-");
+      writeFileSync(
+        path.join(tempDir, "src", "compact.ts"),
+        `/*${disableWord}*/\n/* global foo */\n/* exported bar */\nexport const bar = 1;\n`,
+      );
+      const result = checkLintEscapes(tempDir);
+      expect(result.ok).toBe(false);
+      expect(result.problems).toHaveLength(3);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

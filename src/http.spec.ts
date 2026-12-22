@@ -121,6 +121,16 @@ describe("@bitsentry/plugin-sdk/http", () => {
         preservePath: true,
       }),
     ).toThrow("not in the allowed origins list");
+    expect(() =>
+      validateBaseUrl("https://a.example.com", {
+        allowedOrigins: ["https://a.example.com", "not a url"],
+      }),
+    ).toThrow("Invalid allowed base URL");
+    expect(() =>
+      validateBaseUrl("https://a.example.com", {
+        allowedOrigins: ["https://a.example.com", "https://u:p@evil.example"],
+      }),
+    ).toThrow("embedded credentials");
   });
 
   it("reads bounded text and rejects both Content-Length and streaming overflows", async () => {
@@ -495,6 +505,9 @@ describe("@bitsentry/plugin-sdk/http", () => {
     );
     expect(redactText("abcdef", { maxChars: -2 })).toBe("abcdef");
     expect(redactText("abcdef", { maxChars: 0 })).toBe("");
+    expect(redactText("tok sntrys_ab/phc_0123456789abc end")).toBe(
+      "tok [REDACTED] end",
+    );
 
     expect(() =>
       validateBaseUrl("https://api.example.com/api/..%2fadmin", {

@@ -219,6 +219,46 @@ describe("@bitsentry/plugin-sdk contracts", () => {
     const forgedNullProto: unknown = Object.create(nullProtoParent);
     expect(isJsonSerializableValue(forgedNullProto)).toBe(false);
 
+    const mutatingGetter: Record<string, unknown> = {
+      get a() {
+        delete mutatingGetter.b;
+        return 1;
+      },
+      b: 2,
+    };
+    Object.defineProperty(mutatingGetter, "__proto__", {
+      value: { admin: true },
+      enumerable: true,
+    });
+    expect(validateJsonValue(mutatingGetter)).toEqual({
+      ok: false,
+      reason: 'Reserved object key "__proto__" is not allowed.',
+    });
+
+    const sparse: unknown[] = [];
+    sparse[1] = 1;
+    expect(isJsonSerializableValue(sparse)).toBe(false);
+
+    const growing: unknown[] = [];
+    Object.defineProperty(growing, 0, {
+      get() {
+        growing.push(Number.NaN);
+        return 1;
+      },
+      enumerable: true,
+    });
+    expect(isJsonSerializableValue(growing)).toBe(false);
+
+    const shrinking: unknown[] = [0, 1];
+    Object.defineProperty(shrinking, 0, {
+      get() {
+        shrinking.length = 1;
+        return 1;
+      },
+      enumerable: true,
+    });
+    expect(isJsonSerializableValue(shrinking)).toBe(true);
+
     expect(validateJsonValue({ a: 1 }, { maxDepth: Number.NaN }).ok).toBe(
       false,
     );

@@ -3,7 +3,7 @@ import type {
   DesktopPluginCodeHostContext,
   DesktopPluginOperationContext,
 } from "./index.js";
-import { toAbortError } from "./http.js";
+import { sleepWithSignal, toAbortError } from "./abort.js";
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
@@ -54,17 +54,31 @@ export function createTestActionContext(
   };
 }
 
+function createResponse(
+  body: string,
+  status: number,
+  headers: Record<string, string> | undefined,
+  contentType: string,
+): Response {
+  const merged = new Headers(headers);
+  if (!merged.has("content-type")) {
+    merged.set("content-type", contentType);
+  }
+  return new Response(body, { status, headers: merged });
+}
+
 /** Builds a Response containing JSON content. */
 export function createJsonResponse(
   body: unknown,
   status = 200,
   headers?: Record<string, string>,
 ): Response {
-  const merged = new Headers(headers);
-  if (!merged.has("content-type")) {
-    merged.set("content-type", "application/json; charset=utf-8");
-  }
-  return new Response(JSON.stringify(body), { status, headers: merged });
+  return createResponse(
+    JSON.stringify(body),
+    status,
+    headers,
+    "application/json; charset=utf-8",
+  );
 }
 
 /** Builds a Response containing plain text or HTML content. */
@@ -73,11 +87,7 @@ export function createTextResponse(
   status = 200,
   headers?: Record<string, string>,
 ): Response {
-  const merged = new Headers(headers);
-  if (!merged.has("content-type")) {
-    merged.set("content-type", "text/plain; charset=utf-8");
-  }
-  return new Response(body, { status, headers: merged });
+  return createResponse(body, status, headers, "text/plain; charset=utf-8");
 }
 
 /** Recorded HTTP request captured by createStubFetch. */
@@ -114,102 +124,37 @@ export type StubFetch = typeof fetch & {
   readonly calls: readonly StubFetchCall[];
 };
 
-function resolveRequestUrl(input: RequestInfo | URL): string {
-  if (typeof input === "string") {
-    return input;
-  }
-  if (input instanceof URL) {
-    return input.toString();
-  }
-  return input.url;
-}
-
-function resolveRequestMethod(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): string {
-  if (init?.method !== undefined) {
-    return init.method.toUpperCase();
-  }
-  if (typeof input !== "string" && !(input instanceof URL)) {
-    return input.method.toUpperCase();
-  }
-  return "GET";
-}
-
-function resolveRequestHeaders(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): Headers {
-  if (init?.headers !== undefined) {
-    return new Headers(init.headers);
-  }
-  if (input instanceof Request) {
-    return new Headers(input.headers);
-  }
-  return new Headers();
-}
-
-function resolveRequestSignal(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): AbortSignal | null | undefined {
-  if (init?.signal !== undefined) {
-    return init.signal;
-  }
-  if (input instanceof Request) {
-    return input.signal;
-  }
-  return undefined;
-}
-
-function resolveRequestRedirect(
-  input: RequestInfo | URL,
-  init: RequestInit | undefined,
-): RequestRedirect | undefined {
-  if (init?.redirect !== undefined) {
-    return init.redirect;
-  }
-  if (input instanceof Request) {
-    return input.redirect;
-  }
-  return undefined;
-}
-
-function resolveRequestBody(init: RequestInit | undefined): string | null {
-  if (init?.body === undefined || init.body === null) {
+function resolveRequestBody(body: BodyInit | null | undefined): string | null {
+  if (body === undefined || body === null) {
     return null;
   }
-  if (typeof init.body === "string") {
-    return init.body;
-  }
-  if (init.body instanceof URLSearchParams) {
-    return init.body.toString();
+  if (typeof body === "string" || body instanceof URLSearchParams) {
+    return body.toString();
   }
   return "[binary body]";
 }
 
-function waitWithSignal(
-  delayMs: number,
-  signal: AbortSignal | null | undefined,
-): Promise<void> {
-  if (signal?.aborted === true) {
-    return Promise.reject(toAbortError(signal));
+function describeCall(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): StubFetchCall {
+  const isUrlOrString = typeof input === "string" || input instanceof URL;
+  const request = input instanceof Request ? input : undefined;
+  let url: string;
+  if (typeof input === "string") {
+    url = input;
+  } else {
+    url = input instanceof URL ? input.toString() : input.url;
   }
-  if (delayMs <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(toAbortError(signal));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, delayMs);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  const rawMethod = init?.method ?? (isUrlOrString ? "GET" : input.method);
+  return {
+    url,
+    method: rawMethod.toUpperCase(),
+    headers: new Headers(init?.headers ?? request?.headers),
+    body: resolveRequestBody(init?.body),
+    signal: init?.signal === undefined ? request?.signal : init.signal,
+    redirect: init?.redirect ?? request?.redirect,
+  };
 }
 
 async function resolveStep(
@@ -224,7 +169,7 @@ async function resolveStep(
     return step(call, callIndex);
   }
   if (step.delayMs !== undefined) {
-    await waitWithSignal(step.delayMs, call.signal);
+    await sleepWithSignal(step.delayMs, call.signal);
   }
   if (step.error !== undefined) {
     throw step.error;
@@ -251,14 +196,7 @@ export function createStubFetch(
     const callIndex = cursor;
     cursor += 1;
 
-    const call: StubFetchCall = {
-      url: resolveRequestUrl(input),
-      method: resolveRequestMethod(input, init),
-      headers: resolveRequestHeaders(input, init),
-      body: resolveRequestBody(init),
-      signal: resolveRequestSignal(input, init),
-      redirect: resolveRequestRedirect(input, init),
-    };
+    const call = describeCall(input, init);
     calls.push(call);
 
     if (call.signal?.aborted === true) {

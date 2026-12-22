@@ -39,3 +39,30 @@ export function isSourceLocation(value: unknown): value is {
     typeof end.column === "number"
   );
 }
+
+/** Returns the name of an Identifier AST node, or undefined. */
+export function identifierName(node: unknown): string | undefined {
+  if (hasNodeType(node, "Identifier") && typeof node.name === "string") {
+    return node.name;
+  }
+  return undefined;
+}
+
+/** Returns the string value of a string Literal AST node, or undefined. */
+export function stringLiteralValue(node: unknown): string | undefined {
+  if (hasNodeType(node, "Literal") && typeof node.value === "string") {
+    return node.value;
+  }
+  return undefined;
+}
+
+/** Returns the exported name an ImportSpecifier imports (identifier or string literal). */
+export function importedSpecifierName(node: unknown): string | undefined {
+  if (!hasNodeType(node, "ImportSpecifier") || !isAstRecord(node.imported)) {
+    return undefined;
+  }
+  return (
+    identifierName(node.imported) ??
+    (typeof node.imported.value === "string" ? node.imported.value : undefined)
+  );
+}

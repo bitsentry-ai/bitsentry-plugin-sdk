@@ -44,35 +44,33 @@ const DEFAULT_TEST_FILES = [
   "**/{test,tests,__tests__}/**/*.{ts,mts,cts}",
 ];
 
-const FORBIDDEN_BROAD_IGNORES = new Set([
-  "*",
-  "**",
-  "**/*",
-  "**/*.ts",
-  "src",
-  "src/**",
-  "src/**/*",
-  "src/**/*.ts",
-]);
+const FORBIDDEN_BROAD_IGNORES = new Set(
+  "* ** **/* **/*.ts src src/** src/**/* src/**/*.ts".split(" "),
+);
+const RELAXED_SEVERITIES = new Set<unknown>(["off", "warn", 0, 1]);
+
+function errorRules(names: string): Linter.RulesRecord {
+  return Object.fromEntries(
+    names
+      .trim()
+      .split(/\s+/)
+      .map((name): [string, Linter.RuleEntry] => [name, "error"]),
+  );
+}
 
 const CORRECTNESS_RULES: Linter.RulesRecord = {
+  ...errorRules(`
+    no-var array-callback-return default-case-last no-constructor-return
+    no-empty no-self-compare no-sequences no-throw-literal
+    no-unmodified-loop-condition no-unreachable-loop no-useless-assignment
+    no-useless-catch preserve-caught-error prefer-promise-reject-errors
+    radix require-yield @typescript-eslint/no-loop-func
+    @typescript-eslint/no-non-null-assertion unicorn/error-message
+    unicorn/no-instanceof-array unicorn/prefer-number-properties
+    unicorn/throw-new-error local/no-comments local/no-unchecked-cast
+    local/no-module-mocking local/static-log-message
+  `),
   eqeqeq: ["error", "always", { null: "ignore" }],
-  "no-var": "error",
-  "array-callback-return": "error",
-  "default-case-last": "error",
-  "no-constructor-return": "error",
-  "no-empty": "error",
-  "no-self-compare": "error",
-  "no-sequences": "error",
-  "no-throw-literal": "error",
-  "no-unmodified-loop-condition": "error",
-  "no-unreachable-loop": "error",
-  "no-useless-assignment": "error",
-  "no-useless-catch": "error",
-  "preserve-caught-error": "error",
-  "prefer-promise-reject-errors": "error",
-  radix: "error",
-  "require-yield": "error",
   "no-unused-vars": "off",
   "@typescript-eslint/ban-ts-comment": [
     "error",
@@ -89,8 +87,6 @@ const CORRECTNESS_RULES: Linter.RulesRecord = {
       ignoreRestArgs: false,
     },
   ],
-  "@typescript-eslint/no-loop-func": "error",
-  "@typescript-eslint/no-non-null-assertion": "error",
   "@typescript-eslint/no-unused-vars": [
     "error",
     {
@@ -101,71 +97,46 @@ const CORRECTNESS_RULES: Linter.RulesRecord = {
       varsIgnorePattern: "^_",
     },
   ],
-  "unicorn/error-message": "error",
-  "unicorn/no-instanceof-array": "error",
-  "unicorn/prefer-number-properties": "error",
-  "unicorn/throw-new-error": "error",
-  "local/no-comments": "error",
-  "local/no-unchecked-cast": "error",
-  "local/no-module-mocking": "error",
-  "local/static-log-message": "error",
 };
 
 const READABILITY_RULES: Linter.RulesRecord = {
-  "local/no-multiline-ternary": "error",
-  "local/no-exported-function-expressions": "error",
-  "local/no-exported-string-unions": "error",
-  "no-case-declarations": "error",
-  "no-else-return": "error",
-  "no-implicit-coercion": "error",
-  "no-lonely-if": "error",
-  "no-return-assign": "error",
-  "no-unneeded-ternary": "error",
-  "no-useless-computed-key": "error",
-  "no-useless-concat": "error",
-  "no-useless-escape": "error",
-  "no-useless-rename": "error",
-  "no-useless-return": "error",
-  "object-shorthand": "error",
+  ...errorRules(`
+    local/no-multiline-ternary local/no-exported-function-expressions
+    local/no-exported-string-unions no-case-declarations no-else-return
+    no-implicit-coercion no-lonely-if no-return-assign no-unneeded-ternary
+    no-useless-computed-key no-useless-concat no-useless-escape
+    no-useless-rename no-useless-return object-shorthand prefer-const
+    prefer-exponentiation-operator prefer-object-spread
+    @typescript-eslint/consistent-generic-constructors
+    @typescript-eslint/default-param-last
+    @typescript-eslint/no-confusing-non-null-assertion
+    @typescript-eslint/no-empty-object-type
+    @typescript-eslint/no-inferrable-types
+    @typescript-eslint/no-useless-empty-export
+    @typescript-eslint/prefer-for-of @typescript-eslint/prefer-function-type
+    sonarjs/no-nested-conditional unicorn/no-unnecessary-boolean-comparison
+    unicorn/no-unreadable-iife unicorn/no-useless-boolean-cast
+    unicorn/no-useless-fallback-in-spread
+    unicorn/no-useless-promise-resolve-reject unicorn/no-useless-switch-case
+    unicorn/no-zero-fractions unicorn/prefer-array-find
+    unicorn/prefer-array-flat unicorn/prefer-array-flat-map
+    unicorn/prefer-array-index-of unicorn/prefer-array-some
+    unicorn/prefer-date-now unicorn/prefer-default-parameters
+    unicorn/prefer-else-if unicorn/prefer-includes
+    unicorn/prefer-logical-operator-over-ternary
+    unicorn/prefer-optional-catch-binding unicorn/prefer-regexp-test
+    unicorn/prefer-single-call unicorn/prefer-string-slice
+    unicorn/prefer-string-starts-ends-with
+  `),
   "prefer-arrow-callback": ["error", { allowNamedFunctions: true }],
-  "prefer-const": "error",
-  "prefer-exponentiation-operator": "error",
-  "prefer-object-spread": "error",
-  "@typescript-eslint/consistent-generic-constructors": "error",
-  "@typescript-eslint/default-param-last": "error",
-  "@typescript-eslint/no-confusing-non-null-assertion": "error",
-  "@typescript-eslint/no-empty-object-type": "error",
-  "@typescript-eslint/no-inferrable-types": "error",
-  "@typescript-eslint/no-useless-empty-export": "error",
-  "@typescript-eslint/prefer-for-of": "error",
-  "@typescript-eslint/prefer-function-type": "error",
   "sonarjs/cognitive-complexity": ["error", 15],
-  "sonarjs/no-nested-conditional": "error",
-  "unicorn/no-unnecessary-boolean-comparison": "error",
-  "unicorn/no-unreadable-iife": "error",
-  "unicorn/no-useless-boolean-cast": "error",
-  "unicorn/no-useless-fallback-in-spread": "error",
-  "unicorn/no-useless-promise-resolve-reject": "error",
-  "unicorn/no-useless-switch-case": "error",
-  "unicorn/no-zero-fractions": "error",
-  "unicorn/prefer-array-find": "error",
-  "unicorn/prefer-array-flat": "error",
-  "unicorn/prefer-array-flat-map": "error",
-  "unicorn/prefer-array-index-of": "error",
-  "unicorn/prefer-array-some": "error",
-  "unicorn/prefer-date-now": "error",
-  "unicorn/prefer-default-parameters": "error",
-  "unicorn/prefer-else-if": "error",
-  "unicorn/prefer-includes": "error",
-  "unicorn/prefer-logical-operator-over-ternary": "error",
-  "unicorn/prefer-optional-catch-binding": "error",
-  "unicorn/prefer-regexp-test": "error",
-  "unicorn/prefer-single-call": "error",
-  "unicorn/prefer-string-slice": "error",
-  "unicorn/prefer-string-starts-ends-with": "error",
 };
 
 const VITEST_RULES: Linter.RulesRecord = {
+  ...errorRules(`
+    vitest/no-conditional-expect vitest/no-disabled-tests
+    vitest/no-focused-tests vitest/valid-describe-callback vitest/warn-todo
+  `),
   "vitest/expect-expect": [
     "error",
     {
@@ -178,12 +149,7 @@ const VITEST_RULES: Linter.RulesRecord = {
       ],
     },
   ],
-  "vitest/no-conditional-expect": "error",
-  "vitest/no-disabled-tests": "error",
-  "vitest/no-focused-tests": "error",
-  "vitest/valid-describe-callback": "error",
   "vitest/valid-expect": ["error", { maxArgs: 2 }],
-  "vitest/warn-todo": "error",
 };
 
 /** Options for createPluginEslintConfig. */
@@ -201,39 +167,22 @@ export type CreatePluginEslintConfigOptions = {
 };
 
 function isRelaxedRuleEntry(entry: Linter.RuleEntry | undefined): boolean {
-  if (entry === undefined) {
-    return false;
-  }
-  let severity: unknown = entry;
-  if (Array.isArray(entry)) {
-    severity = entry.at(0);
-  }
-  return (
-    severity === "off" ||
-    severity === "warn" ||
-    severity === 0 ||
-    severity === 1
-  );
+  return RELAXED_SEVERITIES.has(Array.isArray(entry) ? entry.at(0) : entry);
 }
 
 function assertStrictOptions(options: CreatePluginEslintConfigOptions): void {
-  if (options.ignores !== undefined) {
-    for (const pattern of options.ignores) {
-      const normalized = pattern.trim().replace(/^\.\//, "");
-      if (FORBIDDEN_BROAD_IGNORES.has(normalized)) {
-        throw new Error(
-          `Broad ignore pattern "${pattern}" is not allowed in createPluginEslintConfig.`,
-        );
-      }
+  for (const pattern of options.ignores ?? []) {
+    if (FORBIDDEN_BROAD_IGNORES.has(pattern.trim().replace(/^\.\//, ""))) {
+      throw new Error(
+        `Broad ignore pattern "${pattern}" is not allowed in createPluginEslintConfig.`,
+      );
     }
   }
-  if (options.extraRules !== undefined) {
-    for (const [ruleName, entry] of Object.entries(options.extraRules)) {
-      if (isRelaxedRuleEntry(entry)) {
-        throw new Error(
-          `Relaxing ESLint rule "${ruleName}" in extraRules is not allowed; all rules must remain errors.`,
-        );
-      }
+  for (const [ruleName, entry] of Object.entries(options.extraRules ?? {})) {
+    if (isRelaxedRuleEntry(entry)) {
+      throw new Error(
+        `Relaxing ESLint rule "${ruleName}" in extraRules is not allowed; all rules must remain errors.`,
+      );
     }
   }
 }

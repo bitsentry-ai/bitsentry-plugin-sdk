@@ -12,6 +12,11 @@ export {
   type PluginFieldOptions,
 } from "./runtime.js";
 
+const nonEmpty = z.string().min(1);
+const nonEmptyList = z.array(nonEmpty).min(1);
+const positiveInt = z.number().int().positive();
+const recordSchema = z.record(z.string(), z.unknown());
+
 /** Supported field value types for plugin auth, action, and persisted configuration schemas. */
 export const desktopPluginFieldTypeSchema = z.enum([
   "string",
@@ -49,48 +54,45 @@ function isDefaultValueValid(
 /** Schema for a single declared plugin field definition. */
 export const desktopPluginFieldDefinitionSchema = z
   .strictObject({
-    key: z.string().min(1),
-    label: z.string().min(1),
+    key: nonEmpty,
+    label: nonEmpty,
     description: z.string().optional(),
-    placeholder: z.string().min(1).optional(),
+    placeholder: nonEmpty.optional(),
     type: desktopPluginFieldTypeSchema,
     required: z.boolean().default(false),
     secret: z.boolean().optional(),
     defaultValue: z.unknown().optional(),
-    enumValues: z.array(z.string().min(1)).min(1).optional(),
+    enumValues: nonEmptyList.optional(),
   })
   .superRefine((field, context) => {
+    const addIssue = (path: string[], message: string): void => {
+      context.addIssue({ code: "custom", path, message });
+    };
     if (field.enumValues !== undefined && field.type !== "string") {
-      context.addIssue({
-        code: "custom",
-        path: ["enumValues"],
-        message: "enumValues are only supported for string fields.",
-      });
+      addIssue(
+        ["enumValues"],
+        "enumValues are only supported for string fields.",
+      );
     }
-
     if (field.defaultValue === undefined) {
       return;
     }
-
     if (!isDefaultValueValid(field.type, field.defaultValue)) {
-      context.addIssue({
-        code: "custom",
-        path: ["defaultValue"],
-        message: `defaultValue must match the "${field.type}" field type.`,
-      });
+      addIssue(
+        ["defaultValue"],
+        `defaultValue must match the "${field.type}" field type.`,
+      );
     }
-
     if (
       field.type === "string" &&
       field.enumValues !== undefined &&
       typeof field.defaultValue === "string" &&
       !field.enumValues.includes(field.defaultValue)
     ) {
-      context.addIssue({
-        code: "custom",
-        path: ["defaultValue"],
-        message: "defaultValue must be one of the declared enumValues.",
-      });
+      addIssue(
+        ["defaultValue"],
+        "defaultValue must be one of the declared enumValues.",
+      );
     }
   });
 
@@ -109,12 +111,12 @@ export type DesktopPluginActionRiskLevel = z.infer<
 
 /** Strict schema for a declarative plugin action definition. */
 export const desktopPluginActionDefinitionSchema = z.strictObject({
-  id: z.string().min(1),
-  title: z.string().min(1),
-  description: z.string().min(1),
+  id: nonEmpty,
+  title: nonEmpty,
+  description: nonEmpty,
   riskLevel: desktopPluginActionRiskLevelSchema,
   fields: z.array(desktopPluginFieldDefinitionSchema),
-  referencePath: z.string().min(1).optional(),
+  referencePath: nonEmpty.optional(),
 });
 
 /** Declarative plugin action definition without executable handler. */
@@ -126,10 +128,7 @@ export type DesktopPluginActionDefinition = z.infer<
 export const desktopPluginAuthSchema = z
   .strictObject({
     fields: z.array(desktopPluginFieldDefinitionSchema),
-    requiredSets: z
-      .array(z.array(z.string().min(1)).min(1))
-      .min(1)
-      .optional(),
+    requiredSets: z.array(nonEmptyList).min(1).optional(),
   })
   .superRefine((auth, context) => {
     const keys = new Set(auth.fields.map((field) => field.key));
@@ -167,20 +166,15 @@ export type DesktopPluginDataSourceSetupFieldControl = z.infer<
 
 /** Strict schema for a data-source setup field definition. */
 export const desktopPluginDataSourceSetupFieldSchema = z.strictObject({
-  key: z.string().min(1),
-  label: z.string().min(1),
-  placeholder: z.string().min(1).optional(),
-  description: z.string().min(1).optional(),
+  key: nonEmpty,
+  label: nonEmpty,
+  placeholder: nonEmpty.optional(),
+  description: nonEmpty.optional(),
   required: z.boolean().default(false),
   control: desktopPluginDataSourceSetupFieldControlSchema.default("text"),
-  defaultValue: z.string().min(1).optional(),
+  defaultValue: nonEmpty.optional(),
   options: z
-    .array(
-      z.strictObject({
-        label: z.string().min(1),
-        value: z.string().min(1),
-      }),
-    )
+    .array(z.strictObject({ label: nonEmpty, value: nonEmpty }))
     .min(1)
     .optional(),
 });
@@ -192,11 +186,11 @@ export type DesktopPluginDataSourceSetupField = z.infer<
 
 /** Strict schema for optional data-source OAuth metadata. */
 export const desktopPluginDataSourceOauthSchema = z.strictObject({
-  envClientIdName: z.string().min(1).optional(),
-  envClientSecretName: z.string().min(1).optional(),
-  envRedirectUriName: z.string().min(1).optional(),
-  defaultRedirectUri: z.string().min(1).optional(),
-  scopes: z.array(z.string().min(1)).min(1).optional(),
+  envClientIdName: nonEmpty.optional(),
+  envClientSecretName: nonEmpty.optional(),
+  envRedirectUriName: nonEmpty.optional(),
+  defaultRedirectUri: nonEmpty.optional(),
+  scopes: nonEmptyList.optional(),
   publicClient: z.boolean().optional(),
 });
 
@@ -217,58 +211,50 @@ export const DEFAULT_DESKTOP_PLUGIN_TYPE: DesktopPluginType = "data_source";
 /** Serializable plugin-owned persistence vocabulary. No provider IDs live here. */
 export const desktopPluginPersistenceSchema = z
   .strictObject({
-    configVersion: z.number().int().positive(),
+    configVersion: positiveInt,
     configFields: z.array(desktopPluginFieldDefinitionSchema),
-    destinationField: z.string().min(1),
+    destinationField: nonEmpty,
     resources: z.array(
       z.strictObject({
-        type: z.string().min(1),
-        stateVersion: z.number().int().positive(),
-        readActionId: z.string().min(1),
+        type: nonEmpty,
+        stateVersion: positiveInt,
+        readActionId: nonEmpty,
       }),
     ),
-    eventChannels: z.array(z.string().min(1)),
+    eventChannels: z.array(nonEmpty),
   })
   .superRefine((contract, context) => {
+    const check = (invalid: boolean, message: string): void => {
+      if (invalid) {
+        context.addIssue({ code: "custom", message });
+      }
+    };
     const keys = contract.configFields.map((field) => field.key);
-    if (keys.some((key) => RESERVED_OBJECT_KEYS.has(key))) {
-      context.addIssue({
-        code: "custom",
-        message: "Configuration field keys cannot be reserved object keys.",
-      });
-    }
-    if (new Set(keys).size !== keys.length) {
-      context.addIssue({
-        code: "custom",
-        message: "Configuration field keys must be unique.",
-      });
-    }
+    check(
+      keys.some((key) => RESERVED_OBJECT_KEYS.has(key)),
+      "Configuration field keys cannot be reserved object keys.",
+    );
+    check(
+      new Set(keys).size !== keys.length,
+      "Configuration field keys must be unique.",
+    );
     const destination = contract.configFields.find(
       (field) => field.key === contract.destinationField,
     );
-    if (destination?.type !== "string" || !destination.required) {
-      context.addIssue({
-        code: "custom",
-        message: "Destination must be a required string configuration field.",
-      });
-    }
-    if (contract.configFields.some((field) => field.secret === true)) {
-      context.addIssue({
-        code: "custom",
-        message:
-          "Secrets belong in auth fields, never persisted configuration.",
-      });
-    }
-    if (
+    check(
+      destination?.type !== "string" || !destination.required,
+      "Destination must be a required string configuration field.",
+    );
+    check(
+      contract.configFields.some((field) => field.secret === true),
+      "Secrets belong in auth fields, never persisted configuration.",
+    );
+    check(
       new Set(contract.resources.map((resource) => resource.type)).size !==
         contract.resources.length ||
-      new Set(contract.eventChannels).size !== contract.eventChannels.length
-    ) {
-      context.addIssue({
-        code: "custom",
-        message: "Resource types and event channels must be unique.",
-      });
-    }
+        new Set(contract.eventChannels).size !== contract.eventChannels.length,
+      "Resource types and event channels must be unique.",
+    );
   });
 
 /** Serializable plugin-owned persistence metadata. */
@@ -278,7 +264,7 @@ export type DesktopPluginPersistence = z.infer<
 
 /** Strict schema for plugin descriptor metadata (contract version, persistence, dataSource). */
 export const desktopPluginDescriptorMetadataSchema = z.strictObject({
-  contractVersion: z.number().int().positive().optional(),
+  contractVersion: positiveInt.optional(),
   persistence: desktopPluginPersistenceSchema.optional(),
   dataSource: z
     .strictObject({
@@ -296,12 +282,12 @@ export type DesktopPluginDescriptorMetadata = z.infer<
 
 /** Strict schema for a serializable desktop plugin descriptor. */
 export const desktopPluginDescriptorSchema = z.strictObject({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  version: z.string().min(1),
-  description: z.string().min(1),
+  id: nonEmpty,
+  name: nonEmpty,
+  version: nonEmpty,
+  description: nonEmpty,
   type: desktopPluginTypeSchema.default(DEFAULT_DESKTOP_PLUGIN_TYPE),
-  referenceRepositoryPath: z.string().min(1).optional(),
+  referenceRepositoryPath: nonEmpty.optional(),
   metadata: desktopPluginDescriptorMetadataSchema.optional(),
   auth: desktopPluginAuthSchema,
   actions: z.array(desktopPluginActionDefinitionSchema),
@@ -314,8 +300,8 @@ export type DesktopPluginDescriptor = z.infer<
 
 /** Schema for installing a desktop plugin from a base64 artifact. */
 export const desktopPluginInstallFromArtifactRequestSchema = z.object({
-  artifactBase64: z.string().min(1),
-  installRoot: z.string().min(1).optional(),
+  artifactBase64: nonEmpty,
+  installRoot: nonEmpty.optional(),
 });
 
 /** Request payload for installing a plugin from an artifact. */
@@ -325,9 +311,9 @@ export type DesktopPluginInstallFromArtifactRequest = z.infer<
 
 /** Schema for the result of installing a desktop plugin from an artifact. */
 export const desktopPluginInstallFromArtifactResultSchema = z.object({
-  pluginId: z.string().min(1),
-  installedPath: z.string().min(1),
-  extractedEntryPath: z.string().min(1),
+  pluginId: nonEmpty,
+  installedPath: nonEmpty,
+  extractedEntryPath: nonEmpty,
   descriptor: desktopPluginDescriptorSchema,
 });
 
@@ -339,15 +325,12 @@ export type DesktopPluginInstallFromArtifactResult = z.infer<
 /** Schema for a plugin action execution request (connectionConfig remains strict). */
 export const desktopPluginExecutionRequestSchema = z.object({
   connectionConfig: z
-    .strictObject({
-      version: z.number().int().positive(),
-      value: z.record(z.string(), z.unknown()),
-    })
+    .strictObject({ version: positiveInt, value: recordSchema })
     .optional(),
-  pluginId: z.string().min(1),
-  actionId: z.string().min(1),
-  auth: z.record(z.string(), z.unknown()).optional().default({}),
-  input: z.record(z.string(), z.unknown()).optional().default({}),
+  pluginId: nonEmpty,
+  actionId: nonEmpty,
+  auth: recordSchema.optional().default({}),
+  input: recordSchema.optional().default({}),
 });
 
 /** Plugin action execution request payload. */
@@ -357,11 +340,11 @@ export type DesktopPluginExecutionRequest = z.infer<
 
 /** Schema for a normalized plugin action execution result. */
 export const desktopPluginExecutionResultSchema = z.object({
-  pluginId: z.string().min(1),
-  actionId: z.string().min(1),
+  pluginId: nonEmpty,
+  actionId: nonEmpty,
   ok: z.boolean(),
   status: z.number().int().nonnegative(),
-  summary: z.string().min(1),
+  summary: nonEmpty,
   data: z.unknown().optional(),
 });
 
@@ -437,7 +420,7 @@ export const desktopPluginPersistedDataSourceSetupSchema = z.object({
   refreshTokenRef: z.string().optional(),
   expiresAt: z.string().nullable().optional(),
   grantedScopes: z.array(z.string()).optional(),
-  configuration: z.record(z.string(), z.unknown()).default({}),
+  configuration: recordSchema.default({}),
 });
 
 /** Persisted data-source setup record. */
@@ -448,13 +431,13 @@ export type DesktopPluginPersistedDataSourceSetup = z.infer<
 /** Schema for a stored data-source record supplied to buildAuth hooks. */
 export const desktopPluginDataSourceRecordSchema = z.object({
   id: z.string().optional(),
-  sourceType: z.string().min(1),
+  sourceType: nonEmpty,
   name: z.string().optional(),
   accessTokenRef: z.string().nullable().optional(),
   refreshTokenRef: z.string().nullable().optional(),
   expiresAt: z.string().nullable().optional(),
   grantedScopes: z.array(z.string()).optional(),
-  configuration: z.record(z.string(), z.unknown()).default({}),
+  configuration: recordSchema.default({}),
 });
 
 /** Stored data-source record supplied to buildAuth hooks. */
@@ -500,26 +483,23 @@ export type DesktopPluginBuildDataSourceProbeAuthHandler = (
   context: DesktopPluginBuildDataSourceProbeAuthContext,
 ) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
+function fn<T>(name: string): z.ZodCustom<T, T> {
+  return z.custom<T>(
+    (value) => typeof value === "function",
+    `${name} must be a function.`,
+  );
+}
+
 /** Strict schema for executable data-source hooks on a desktop code plugin. */
 export const desktopCodePluginDataSourceSchema = z.strictObject({
-  resolveSetup: z
-    .custom<DesktopPluginResolveDataSourceSetupHandler>(
-      (value) => typeof value === "function",
-      "resolveSetup must be a function.",
-    )
-    .optional(),
-  buildAuth: z
-    .custom<DesktopPluginBuildDataSourceAuthHandler>(
-      (value) => typeof value === "function",
-      "buildAuth must be a function.",
-    )
-    .optional(),
-  buildProbeAuth: z
-    .custom<DesktopPluginBuildDataSourceProbeAuthHandler>(
-      (value) => typeof value === "function",
-      "buildProbeAuth must be a function.",
-    )
-    .optional(),
+  resolveSetup:
+    fn<DesktopPluginResolveDataSourceSetupHandler>("resolveSetup").optional(),
+  buildAuth:
+    fn<DesktopPluginBuildDataSourceAuthHandler>("buildAuth").optional(),
+  buildProbeAuth:
+    fn<DesktopPluginBuildDataSourceProbeAuthHandler>(
+      "buildProbeAuth",
+    ).optional(),
   probeProjectIdentity: z.enum(["id", "slug"]).optional(),
 });
 
@@ -531,10 +511,7 @@ export type DesktopCodePluginDataSource = z.infer<
 /** Strict schema for an executable action on a desktop code plugin. */
 export const desktopCodePluginActionSchema = z.strictObject({
   ...desktopPluginActionDefinitionSchema.shape,
-  execute: z.custom<DesktopPluginCodeActionHandler>(
-    (value) => typeof value === "function",
-    "execute must be a function.",
-  ),
+  execute: fn<DesktopPluginCodeActionHandler>("execute"),
 });
 
 /** Executable action on a desktop code plugin. */
@@ -561,22 +538,15 @@ export interface DesktopPluginPersistenceHandlers {
 
 /** Strict schema for executable persistence handlers on a desktop code plugin. */
 export const desktopCodePluginPersistenceSchema = z.strictObject({
-  validateConfig: z.custom<DesktopPluginPersistenceHandlers["validateConfig"]>(
-    (value) => typeof value === "function",
-    "validateConfig must be a function.",
-  ),
-  upgradeConfig: z
-    .custom<NonNullable<DesktopPluginPersistenceHandlers["upgradeConfig"]>>(
-      (value) => typeof value === "function",
-      "upgradeConfig must be a function.",
-    )
-    .optional(),
-  validateResourceState: z.custom<
+  validateConfig:
+    fn<DesktopPluginPersistenceHandlers["validateConfig"]>("validateConfig"),
+  upgradeConfig:
+    fn<NonNullable<DesktopPluginPersistenceHandlers["upgradeConfig"]>>(
+      "upgradeConfig",
+    ).optional(),
+  validateResourceState: fn<
     DesktopPluginPersistenceHandlers["validateResourceState"]
-  >(
-    (value) => typeof value === "function",
-    "validateResourceState must be a function.",
-  ),
+  >("validateResourceState"),
 });
 
 /** Strict schema for a complete executable desktop code plugin module. */
@@ -668,10 +638,7 @@ function buildSingleFieldSchema(
     const defaultValue = field.defaultValue;
     return schema.default(() => structuredClone(defaultValue));
   }
-  if (!field.required) {
-    return schema.optional();
-  }
-  return schema;
+  return field.required ? schema : schema.optional();
 }
 
 /**
@@ -713,152 +680,32 @@ export function buildPluginInputSchema(
   });
 }
 
-const READ_LEADING_VERBS = new Set([
-  "check",
-  "count",
-  "describe",
-  "diff",
-  "download",
-  "export",
-  "fetch",
-  "find",
-  "get",
-  "health",
-  "inspect",
-  "list",
-  "lookup",
-  "ping",
-  "preview",
-  "probe",
-  "query",
-  "read",
-  "search",
-  "show",
-  "status",
-  "test",
-  "validate",
-  "verify",
-  "view",
-  "whoami",
-]);
+function wordSet(words: string): ReadonlySet<string> {
+  return new Set(words.trim().split(/\s+/));
+}
 
-const MUTATING_VERBS = new Set([
-  "ack",
-  "acknowledge",
-  "add",
-  "apply",
-  "approve",
-  "archive",
-  "assign",
-  "attach",
-  "block",
-  "cancel",
-  "clear",
-  "clone",
-  "close",
-  "comment",
-  "copy",
-  "create",
-  "delete",
-  "deploy",
-  "destroy",
-  "detach",
-  "disable",
-  "drop",
-  "edit",
-  "enable",
-  "escalate",
-  "exchange",
-  "exec",
-  "execute",
-  "flush",
-  "grant",
-  "import",
-  "insert",
-  "install",
-  "invite",
-  "invoke",
-  "kill",
-  "label",
-  "link",
-  "lock",
-  "merge",
-  "migrate",
-  "modify",
-  "move",
-  "mute",
-  "patch",
-  "pause",
-  "post",
-  "publish",
-  "purge",
-  "put",
-  "reboot",
-  "refresh",
-  "reject",
-  "remediate",
-  "remove",
-  "rename",
-  "reopen",
-  "replace",
-  "reply",
-  "reset",
-  "resolve",
-  "restart",
-  "restore",
-  "resume",
-  "revert",
-  "revoke",
-  "rollback",
-  "rotate",
-  "run",
-  "save",
-  "scale",
-  "send",
-  "set",
-  "shutdown",
-  "silence",
-  "start",
-  "stop",
-  "submit",
-  "sync",
-  "tag",
-  "terminate",
-  "transition",
-  "trigger",
-  "truncate",
-  "unarchive",
-  "uninstall",
-  "unlabel",
-  "unlink",
-  "unmute",
-  "unpublish",
-  "untag",
-  "update",
-  "upgrade",
-  "upload",
-  "upsert",
-  "wipe",
-  "write",
-]);
+const READ_LEADING_VERBS = wordSet(`
+  check count describe diff download export fetch find get health inspect list
+  lookup ping preview probe query read search show status test validate verify
+  view whoami
+`);
 
-const DESTRUCTIVE_VERBS = new Set([
-  "delete",
-  "destroy",
-  "drop",
-  "kill",
-  "purge",
-  "reboot",
-  "remove",
-  "reset",
-  "revoke",
-  "rollback",
-  "shutdown",
-  "terminate",
-  "truncate",
-  "uninstall",
-  "wipe",
-]);
+const MUTATING_VERBS = wordSet(`
+  ack acknowledge add apply approve archive assign attach block cancel clear
+  clone close comment copy create delete deploy destroy detach disable drop
+  edit enable escalate exchange exec execute flush grant import insert install
+  invite invoke kill label link lock merge migrate modify move mute patch
+  pause post publish purge put reboot refresh reject remediate remove rename
+  reopen replace reply reset resolve restart restore resume revert revoke
+  rollback rotate run save scale send set shutdown silence start stop submit
+  sync tag terminate transition trigger truncate unarchive uninstall unlabel
+  unlink unmute unpublish untag update upgrade upload upsert wipe write
+`);
+
+const DESTRUCTIVE_VERBS = wordSet(`
+  delete destroy drop kill purge reboot remove reset revoke rollback shutdown
+  terminate truncate uninstall wipe
+`);
 
 const MIN_DESTRUCTIVE_DESCRIPTION_LENGTH = 10;
 
@@ -910,38 +757,35 @@ function findMutatingVerb(tokens: readonly string[]): string | undefined {
 
 function hasDestructiveVerb(tokens: readonly string[]): boolean {
   const first = tokens.at(0);
-  if (first === undefined) {
-    return false;
-  }
-  if (DESTRUCTIVE_VERBS.has(first)) {
-    return true;
-  }
-  if (READ_LEADING_VERBS.has(first)) {
-    return false;
-  }
-  return tokens.some((token) => DESTRUCTIVE_VERBS.has(token));
+  return (
+    first !== undefined &&
+    !READ_LEADING_VERBS.has(first) &&
+    tokens.some((token) => DESTRUCTIVE_VERBS.has(token))
+  );
 }
+
+type ReportIssue = (code: string, path: string, message: string) => void;
 
 function checkFieldKeys(
   fields: readonly DesktopPluginFieldDefinition[],
   basePath: string,
-  issues: PluginManifestSafetyIssue[],
+  report: ReportIssue,
 ): void {
   const seen = new Set<string>();
   for (const field of fields) {
     if (RESERVED_OBJECT_KEYS.has(field.key)) {
-      issues.push({
-        code: "reserved_field_key",
-        path: `${basePath}.${field.key}`,
-        message: `Field key "${field.key}" is a reserved object key.`,
-      });
+      report(
+        "reserved_field_key",
+        `${basePath}.${field.key}`,
+        `Field key "${field.key}" is a reserved object key.`,
+      );
     }
     if (seen.has(field.key)) {
-      issues.push({
-        code: "duplicate_field_key",
-        path: `${basePath}.${field.key}`,
-        message: `Duplicate field key "${field.key}".`,
-      });
+      report(
+        "duplicate_field_key",
+        `${basePath}.${field.key}`,
+        `Duplicate field key "${field.key}".`,
+      );
     }
     seen.add(field.key);
   }
@@ -950,38 +794,37 @@ function checkFieldKeys(
 function checkActionSafety(
   action: DesktopPluginActionDefinition,
   index: number,
-  issues: PluginManifestSafetyIssue[],
+  report: ReportIssue,
 ): void {
   const actionPath = `actions[${String(index)}](${action.id})`;
-  checkFieldKeys(action.fields, `${actionPath}.fields`, issues);
-
+  checkFieldKeys(action.fields, `${actionPath}.fields`, report);
   const tokens = tokenizeActionId(action.id);
   const mutatingVerb = findMutatingVerb(tokens);
   if (action.riskLevel === "read" && mutatingVerb !== undefined) {
-    issues.push({
-      code: "mutating_action_marked_read",
-      path: `${actionPath}.riskLevel`,
-      message: `Action "${action.id}" uses mutating verb "${mutatingVerb}" and must declare riskLevel "write".`,
-    });
+    report(
+      "mutating_action_marked_read",
+      `${actionPath}.riskLevel`,
+      `Action "${action.id}" uses mutating verb "${mutatingVerb}" and must declare riskLevel "write".`,
+    );
   }
-
   if (
     action.riskLevel === "write" &&
     hasDestructiveVerb(tokens) &&
     action.description.trim().length < MIN_DESTRUCTIVE_DESCRIPTION_LENGTH
   ) {
-    issues.push({
-      code: "missing_write_description",
-      path: `${actionPath}.description`,
-      message: `Destructive write action "${action.id}" must provide a clear description for engineer approval.`,
-    });
+    report(
+      "missing_write_description",
+      `${actionPath}.description`,
+      `Destructive write action "${action.id}" must provide a clear description for engineer approval.`,
+    );
   }
 }
 
 function checkPersistenceSafety(
   descriptor: DesktopPluginDescriptor,
+  authKeys: ReadonlySet<string>,
   actionsById: ReadonlyMap<string, DesktopPluginActionDefinition>,
-  issues: PluginManifestSafetyIssue[],
+  report: ReportIssue,
 ): void {
   const persistence = descriptor.metadata?.persistence;
   if (persistence === undefined) {
@@ -990,33 +833,32 @@ function checkPersistenceSafety(
   checkFieldKeys(
     persistence.configFields,
     "metadata.persistence.configFields",
-    issues,
+    report,
   );
-  const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
   for (const field of persistence.configFields) {
+    const fieldPath = `metadata.persistence.configFields.${field.key}`;
     if (authKeys.has(field.key)) {
-      issues.push({
-        code: "config_auth_key_collision",
-        path: `metadata.persistence.configFields.${field.key}`,
-        message: `Persisted config field "${field.key}" collides with an auth credential key.`,
-      });
+      report(
+        "config_auth_key_collision",
+        fieldPath,
+        `Persisted config field "${field.key}" collides with an auth credential key.`,
+      );
     }
     if (field.secret === true) {
-      issues.push({
-        code: "secret_in_config",
-        path: `metadata.persistence.configFields.${field.key}`,
-        message: `Persisted config field "${field.key}" cannot be marked secret.`,
-      });
+      report(
+        "secret_in_config",
+        fieldPath,
+        `Persisted config field "${field.key}" cannot be marked secret.`,
+      );
     }
   }
   for (const resource of persistence.resources) {
-    const readAction = actionsById.get(resource.readActionId);
-    if (readAction === undefined || readAction.riskLevel !== "read") {
-      issues.push({
-        code: "invalid_resource_read_action",
-        path: `metadata.persistence.resources.${resource.type}.readActionId`,
-        message: `Resource "${resource.type}" readActionId "${resource.readActionId}" must reference a declared read action.`,
-      });
+    if (actionsById.get(resource.readActionId)?.riskLevel !== "read") {
+      report(
+        "invalid_resource_read_action",
+        `metadata.persistence.resources.${resource.type}.readActionId`,
+        `Resource "${resource.type}" readActionId "${resource.readActionId}" must reference a declared read action.`,
+      );
     }
   }
 }
@@ -1030,7 +872,10 @@ export function validatePluginManifestSafety(
   descriptor: DesktopPluginDescriptor,
 ): PluginManifestSafetyResult {
   const issues: PluginManifestSafetyIssue[] = [];
-  checkFieldKeys(descriptor.auth.fields, "auth.fields", issues);
+  const report: ReportIssue = (code, path, message) => {
+    issues.push({ code, path, message });
+  };
+  checkFieldKeys(descriptor.auth.fields, "auth.fields", report);
 
   const authKeys = new Set(descriptor.auth.fields.map((field) => field.key));
   for (const [setIndex, set] of (
@@ -1038,11 +883,11 @@ export function validatePluginManifestSafety(
   ).entries()) {
     for (const key of set) {
       if (!authKeys.has(key)) {
-        issues.push({
-          code: "unknown_auth_required_set_key",
-          path: `auth.requiredSets[${String(setIndex)}]`,
-          message: `Auth requiredSets references undeclared field "${key}".`,
-        });
+        report(
+          "unknown_auth_required_set_key",
+          `auth.requiredSets[${String(setIndex)}]`,
+          `Auth requiredSets references undeclared field "${key}".`,
+        );
       }
     }
   }
@@ -1050,19 +895,18 @@ export function validatePluginManifestSafety(
   const actionsById = new Map<string, DesktopPluginActionDefinition>();
   for (const [index, action] of descriptor.actions.entries()) {
     if (actionsById.has(action.id)) {
-      issues.push({
-        code: "duplicate_action_id",
-        path: `actions[${String(index)}].id`,
-        message: `Duplicate action id "${action.id}".`,
-      });
+      report(
+        "duplicate_action_id",
+        `actions[${String(index)}].id`,
+        `Duplicate action id "${action.id}".`,
+      );
     } else {
       actionsById.set(action.id, action);
     }
-    checkActionSafety(action, index, issues);
+    checkActionSafety(action, index, report);
   }
 
-  checkPersistenceSafety(descriptor, actionsById, issues);
-
+  checkPersistenceSafety(descriptor, authKeys, actionsById, report);
   return { ok: issues.length === 0, issues };
 }
 

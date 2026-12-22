@@ -6,7 +6,9 @@ import {
   desktopPluginDescriptorSchema,
   desktopPluginExecutionRequestSchema,
   hasPluginCredentials,
+  PluginPersistenceError,
   pluginSuccess,
+  requirePluginPersistence,
   toPluginDescriptor,
   upgradePluginConnectionConfig,
   validatePluginConnectionConfig,
@@ -164,6 +166,13 @@ describe("plugin-owned persistence contract", () => {
     expect(() => validatePluginResourceState(plugin, "case", 1, {})).toThrow(
       "invalid_configuration",
     );
+    plugin.persistence.validateResourceState = () => {
+      plugin.auth.fields.length = 0;
+      return { apiKey: "secret" };
+    };
+    expect(() => validatePluginResourceState(plugin, "case", 1, {})).toThrow(
+      "invalid_configuration",
+    );
   });
 
   it("keeps legacy plugins usable but rejects partially declared persistence", () => {
@@ -274,5 +283,23 @@ describe("persistence boundary snapshots and explicit upgrades", () => {
     });
     expect(hasPluginCredentials(plugin, {})).toBe(false);
     expect(hasPluginCredentials(plugin, { constructor: "private" })).toBe(true);
+  });
+
+  it("rejects non-array persistence resources with PluginPersistenceError", () => {
+    const descriptor = toPluginDescriptor(example());
+    const persistence = descriptor.metadata?.persistence;
+    if (persistence === undefined) {
+      throw new Error("Missing fixture persistence");
+    }
+    Object.defineProperty(persistence, "resources", {
+      value: "case",
+      configurable: true,
+    });
+    expect(() => requirePluginPersistence(descriptor)).toThrow(
+      PluginPersistenceError,
+    );
+    expect(() => requirePluginPersistence(descriptor)).toThrow(
+      "invalid_configuration",
+    );
   });
 });

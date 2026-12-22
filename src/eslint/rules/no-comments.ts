@@ -1,19 +1,21 @@
 import type { Rule, SourceCode } from "eslint";
-import { isAstRecord, isRange } from "./ast-guards.js";
+import { hasNodeType, isAstRecord, isRange } from "./ast-guards.js";
 
 type SourceComment = ReturnType<SourceCode["getAllComments"]>[number];
 
-const DIRECTIVE_PATTERNS = [
-  /^eslint(?:-disable|-enable|-disable-line|-disable-next-line)?\b/,
-  /^(?:global|globals|exported)\s/,
-  /^[#@] sourceMappingURL=/,
-  /^@ts-/,
-  /^(?:prettier-ignore|istanbul ignore|c8 ignore|v8 ignore)\b/,
-  /^[@#]__(?:PURE|NO_SIDE_EFFECTS)__/,
-  /^(?:@vite-ignore\b|webpack[A-Z]|@jsx)/,
-  /^@(?:vitest|jest)-environment\b/,
-  /^i18n-ignore-(?:file|line|next-line)\b/,
-];
+const DIRECTIVE_PATTERN = new RegExp(
+  [
+    "^eslint(?:-disable|-enable|-disable-line|-disable-next-line)?\\b",
+    "^(?:global|globals|exported)\\s",
+    "^[#@] sourceMappingURL=",
+    "^@ts-",
+    "^(?:prettier-ignore|istanbul ignore|c8 ignore|v8 ignore)\\b",
+    "^[@#]__(?:PURE|NO_SIDE_EFFECTS)__",
+    "^(?:@vite-ignore\\b|webpack[A-Z]|@jsx)",
+    "^@(?:vitest|jest)-environment\\b",
+    "^i18n-ignore-(?:file|line|next-line)\\b",
+  ].join("|"),
+);
 
 const LICENSE_PATTERN = /copyright|license|spdx-license-identifier/i;
 
@@ -22,29 +24,22 @@ const EXPORT_DECLARATION_TYPES = new Set([
   "ExportDefaultDeclaration",
 ]);
 
-const PUBLIC_MEMBER_TYPES = new Set([
-  "MethodDefinition",
-  "PropertyDefinition",
-  "TSAbstractMethodDefinition",
-  "TSAbstractPropertyDefinition",
-  "TSEnumMember",
-  "TSMethodSignature",
-  "TSPropertySignature",
-]);
+const PUBLIC_MEMBER_TYPES = new Set(
+  "MethodDefinition PropertyDefinition TSAbstractMethodDefinition TSAbstractPropertyDefinition TSEnumMember TSMethodSignature TSPropertySignature".split(
+    " ",
+  ),
+);
 
 function isDirective(comment: SourceComment): boolean {
   const commentType: string = comment.type;
-  if (commentType === "Shebang") {
-    return true;
-  }
   if (
-    comment.type === "Line" &&
-    /^\/\s*<(?:reference|amd-module|amd-dependency)\b/.test(comment.value)
+    commentType === "Shebang" ||
+    (comment.type === "Line" &&
+      /^\/\s*<(?:reference|amd-module|amd-dependency)\b/.test(comment.value))
   ) {
     return true;
   }
-  const text = comment.value.replace(/^[\s*]*/, "");
-  return DIRECTIVE_PATTERNS.some((pattern) => pattern.test(text));
+  return DIRECTIVE_PATTERN.test(comment.value.replace(/^[\s*]*/, ""));
 }
 
 function isLicenseHeader(
@@ -101,40 +96,31 @@ function hasExportedAncestor(node: Record<string, unknown>): boolean {
 }
 
 function isPublicMember(node: Record<string, unknown>): boolean {
-  if (typeof node.type !== "string" || !PUBLIC_MEMBER_TYPES.has(node.type)) {
-    return false;
-  }
-  if (node.accessibility === "private" || node.accessibility === "protected") {
-    return false;
-  }
-  if (isAstRecord(node.key) && node.key.type === "PrivateIdentifier") {
-    return false;
-  }
-  return true;
+  return (
+    typeof node.type === "string" &&
+    PUBLIC_MEMBER_TYPES.has(node.type) &&
+    node.accessibility !== "private" &&
+    node.accessibility !== "protected" &&
+    !hasNodeType(node.key, "PrivateIdentifier")
+  );
 }
 
 function startsExportedDecoratorAt(
   sourceCode: SourceCode,
   tokenStart: number,
 ): boolean {
-  for (const statement of sourceCode.ast.body) {
+  return sourceCode.ast.body.some((statement) => {
     if (!isAstRecord(statement) || !isAstRecord(statement.declaration)) {
-      continue;
+      return false;
     }
     const { decorators } = statement.declaration;
-    if (!Array.isArray(decorators) || decorators.length === 0) {
-      continue;
-    }
-    const first: unknown = decorators[0];
-    if (
+    const first: unknown = Array.isArray(decorators) ? decorators[0] : null;
+    return (
       isAstRecord(first) &&
       isRange(first.range) &&
       first.range[0] === tokenStart
-    ) {
-      return true;
-    }
-  }
-  return false;
+    );
+  });
 }
 
 function isPublicApiDoc(
@@ -150,20 +136,19 @@ function isPublicApiDoc(
   if (nextToken === null) {
     return false;
   }
-  if (startsExportedDecoratorAt(sourceCode, nextToken.range[0])) {
+  const start = nextToken.range[0];
+  if (startsExportedDecoratorAt(sourceCode, start)) {
     return true;
   }
-  const node = outermostNodeStartingAt(sourceCode, nextToken.range[0]);
+  const node = outermostNodeStartingAt(sourceCode, start);
   if (node === undefined) {
     return false;
   }
-  if (
-    typeof node.type === "string" &&
-    EXPORT_DECLARATION_TYPES.has(node.type)
-  ) {
-    return true;
-  }
-  return isPublicMember(node) && hasExportedAncestor(node);
+  return (
+    (typeof node.type === "string" &&
+      EXPORT_DECLARATION_TYPES.has(node.type)) ||
+    (isPublicMember(node) && hasExportedAncestor(node))
+  );
 }
 
 /** Disallows comments except tool directives, license headers, and JSDoc on exported APIs. */

@@ -131,6 +131,38 @@ describe("@bitsentry/plugin-sdk/parsers", () => {
       }),
     ).toThrow('Disallowed reserved object key "__proto__"');
     expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+
+    const customProto = { kind: "non-plain" };
+    const inst: Record<string, unknown> = {};
+    Object.setPrototypeOf(inst, customProto);
+    const mutator: Record<string, unknown> = {};
+    Object.defineProperty(mutator, "trigger", {
+      enumerable: true,
+      get() {
+        Object.setPrototypeOf(inst, Object.prototype);
+        return 1;
+      },
+    });
+    const expandedInst = expandDottedKeysSafe({
+      a: inst,
+      b: mutator,
+      "a.y": 2,
+    });
+    expect(expandedInst.a).toEqual({ y: 2 });
+    expect(expandedInst.a).not.toBe(inst);
+    expect("y" in inst).toBe(false);
+
+    let protoCalls = 0;
+    const proxyTarget: Record<string, unknown> = { ok: 1 };
+    const flipping = new Proxy(proxyTarget, {
+      getPrototypeOf: () => {
+        protoCalls += 1;
+        return protoCalls === 1 ? customProto : Object.prototype;
+      },
+    });
+    const expandedProxy = expandDottedKeysSafe({ a: flipping, "a.b": 2 });
+    expect(expandedProxy.a).toEqual({ ok: 1, b: 2 });
+    expect("b" in proxyTarget).toBe(false);
   });
 
   it("reads scalars, numbers, booleans, delimited arrays, strict integers, and records", () => {

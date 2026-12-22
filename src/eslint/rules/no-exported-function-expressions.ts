@@ -1,13 +1,6 @@
 import type { Rule } from "eslint";
 import { hasNodeType, isAstRecord, isSourceLocation } from "./ast-guards.js";
 
-function isFunctionValue(node: unknown): boolean {
-  return (
-    hasNodeType(node, "ArrowFunctionExpression") ||
-    hasNodeType(node, "FunctionExpression")
-  );
-}
-
 /** Requires directly exported function values to use function declarations. */
 export const noExportedFunctionExpressionsRule: Rule.RuleModule = {
   meta: {
@@ -40,11 +33,14 @@ export const noExportedFunctionExpressionsRule: Rule.RuleModule = {
             continue;
           }
           const { id, init } = declarator;
+          const isFn =
+            hasNodeType(init, "ArrowFunctionExpression") ||
+            hasNodeType(init, "FunctionExpression");
           if (
             !hasNodeType(id, "Identifier") ||
             typeof id.name !== "string" ||
             id.typeAnnotation !== undefined ||
-            !isFunctionValue(init) ||
+            !isFn ||
             !isSourceLocation(id.loc)
           ) {
             continue;
